@@ -15,7 +15,7 @@ sensitive action, or escalates with its findings.
 
 | Component | Stack | Responsibility |
 |-----------|-------|----------------|
-| `backend/support-core` | Java 21, Spring Boot 3, Flyway | System of record: customers, subscriptions, orders, refunds, notes, KB articles. Enforces idempotency and tenant scoping. |
+| `backend/support-core` | Java 21, Spring Boot 4, Flyway | System of record: customers, subscriptions, orders, refunds, notes, KB articles. Enforces idempotency and tenant scoping. |
 | `backend/agent-service` | Python 3.12, FastAPI, LangGraph | Ticket workflow: intake → triage → investigate → decide → (approve) → act → respond. Typed tools, checkpointed state, audit log. |
 | `frontend/console` | React + TypeScript | Human approval console. No business rules. |
 | `services/db` | Postgres 16 + pgvector | Storage for both services. |
@@ -34,7 +34,7 @@ One Postgres instance hosts two databases, each owned by its own login role
 The agent has no credentials for support_core; every read and write goes through support-core's API.
 
 `CONNECT` on both databases is revoked from `PUBLIC`, so each role can reach only its own database.
-Extensions are created by the owning service's migrations.
+Extensions needing superuser (pgvector) are created by the DB init script; migrations only verify them.
 
 ## 4. Action catalog
 
