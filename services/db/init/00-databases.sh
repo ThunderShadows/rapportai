@@ -3,7 +3,7 @@
 # One database per service, each owned by its own login role.
 # PUBLIC loses CONNECT so a role can only reach the database it owns:
 # the agent role cannot connect to support_core, and vice versa.
-# Extensions (e.g. vector) are created by each service's migrations, not here.
+# Extensions that need superuser (vector) are created at the end of this script.
 set -euo pipefail
 
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres \
@@ -18,3 +18,9 @@ CREATE DATABASE agent        OWNER agent;
 REVOKE CONNECT, TEMPORARY ON DATABASE support_core FROM PUBLIC; 
 REVOKE CONNECT, TEMPORARY ON DATABASE agent        FROM PUBLIC;
 SQL
+
+# pgvector is not a trusted extension: only a superuser can create it.
+# Create it here, inside support_core (extensions are per database);
+# support-core's migrations only verify it exists.
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname support_core \
+  -c 'CREATE EXTENSION IF NOT EXISTS vector;'
