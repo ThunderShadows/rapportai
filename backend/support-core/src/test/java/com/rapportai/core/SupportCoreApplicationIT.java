@@ -12,40 +12,15 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.core.env.Environment;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.postgresql.PostgreSQLContainer;
-import org.testcontainers.utility.DockerImageName;
-import org.testcontainers.utility.MountableFile;
+
+import com.rapportai.core.testsupport.PostgresContainerSupport;
 
 /**
- * Boots the application against the same Postgres image and the same init script
- * used by docker-compose, connecting as the support_core role (not the superuser).
+ * Boots the whole application against the shared test database (same image, same init script
+ * as docker-compose), connecting as the support_core role (not the superuser).
  */
-@Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
-class SupportCoreApplicationIT {
-
-	private static final String CORE_PASSWORD = "core-test-pw";
-
-	@Container
-	static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(
-			DockerImageName.parse("pgvector/pgvector:0.8.0-pg16").asCompatibleSubstituteFor("postgres"))
-		.withEnv("SUPPORT_CORE_DB_PASSWORD", CORE_PASSWORD)
-		.withEnv("AGENT_DB_PASSWORD", "agent-test-pw")
-		.withCopyFileToContainer(
-				MountableFile.forHostPath("../../services/db/init/00-databases.sh", 0755),
-				"/docker-entrypoint-initdb.d/00-databases.sh");
-
-	@DynamicPropertySource
-	static void datasource(DynamicPropertyRegistry registry) {
-		registry.add("spring.datasource.url", () -> "jdbc:postgresql://%s:%d/support_core"
-			.formatted(POSTGRES.getHost(), POSTGRES.getMappedPort(5432)));
-		registry.add("spring.datasource.username", () -> "support_core");
-		registry.add("spring.datasource.password", () -> CORE_PASSWORD);
-	}
+class SupportCoreApplicationIT extends PostgresContainerSupport {
 
 	// Uses the application's own DataSource (connection pool), not a separate connection.
 	@Autowired
