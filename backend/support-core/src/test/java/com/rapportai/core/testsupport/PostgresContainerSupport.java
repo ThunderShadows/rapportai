@@ -33,5 +33,9 @@ public abstract class PostgresContainerSupport {
 			.formatted(POSTGRES.getHost(), POSTGRES.getMappedPort(5432)));
 		registry.add("spring.datasource.username", () -> "support_core");
 		registry.add("spring.datasource.password", () -> CORE_PASSWORD);
+		registry.add("support-core.service-api-key", () -> SERVICE_API_KEY);
 	}
+
+	/** Shared secret agent-service must send in X-Service-Key; test value only. */
+	protected static final String SERVICE_API_KEY = "test-service-key";
 }
