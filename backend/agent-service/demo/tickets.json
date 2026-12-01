@@ -1,0 +1,17 @@
+[
+  {
+    "ticket_id": "T-DEMO-1",
+    "customer_id": "00000000-0000-4000-8000-000000000101",
+    "text": "Hi, I was charged twice for my Pro plan this month, two $49 charges a few minutes apart. Can you sort this out?"
+  },
+  {
+    "ticket_id": "T-DEMO-2",
+    "customer_id": "00000000-0000-4000-8000-000000000102",
+    "text": "My account says my subscription is past due but I didn't change anything. Why did my renewal fail, and will I lose access?"
+  },
+  {
+    "ticket_id": "T-DEMO-3",
+    "customer_id": "00000000-0000-4000-8000-000000000103",
+    "text": "I upgraded to Team a couple of weeks ago and got an extra $25 charge on top of my usual $49. What is this charge for?"
+  }
+]
