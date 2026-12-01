@@ -15,6 +15,10 @@ spring:
     problemdetails:
       enabled: true
 
+support-core:
+  # Shared secret agent-service sends in X-Service-Key. No default: startup fails without it.
+  service-api-key: ${SUPPORT_CORE_SERVICE_API_KEY}
+
 management:
   endpoints:
     web:
