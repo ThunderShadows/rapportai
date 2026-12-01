@@ -1,0 +1,148 @@
+"""Typed read tools: the customer comes from the ticket context, never from model arguments."""
+
+import json
+from collections.abc import Callable
+from uuid import UUID
+
+import httpx
+import pytest
+
+from agent_service.support_core import SupportCoreClient, SupportCoreSettings
+from agent_service.tools import (
+    GetCustomerInput,
+    GetOrdersInput,
+    GetSubscriptionsInput,
+    ReadTools,
+    TicketContext,
+    ToolError,
+)
+
+SERVICE_KEY = "test-service-key"
+TICKET_CUSTOMER = UUID("00000000-0000-4000-8000-000000000101")
+OTHER_CUSTOMER = UUID("00000000-0000-4000-8000-000000000102")
+SUBSCRIPTION = UUID("00000000-0000-4000-8000-000000000301")
+
+CUSTOMER_JSON = {
+    "id": str(TICKET_CUSTOMER),
+    "email": "priya.shah@example.com",
+    "name": "Priya Shah",
+    "createdAt": "2026-05-15T10:00:00Z",
+}
+SUBSCRIPTION_JSON = {
+    "id": str(SUBSCRIPTION),
+    "planCode": "pro-monthly",
+    "planName": "Pro",
+    "priceCents": 4900,
+    "currency": "USD",
+    "billingInterval": "MONTH",
+    "status": "ACTIVE",
+    "currentPeriodEnd": "2026-12-29T10:00:00Z",
+}
+
+Handler = Callable[[httpx.Request], httpx.Response]
+
+
+def make_tools(handler: Handler, sent: list[httpx.Request] | None = None) -> ReadTools:
+    def recording(request: httpx.Request) -> httpx.Response:
+        if sent is not None:
+            sent.append(request)
+        return handler(request)
+
+    client = SupportCoreClient(
+        SupportCoreSettings(base_url="http://support-core", service_key=SERVICE_KEY),
+        transport=httpx.MockTransport(recording),
+    )
+    return ReadTools(client, TicketContext(ticket_id="T-1001", customer_id=TICKET_CUSTOMER))
+
+
+def test_requests_carry_service_key_and_the_ticket_customer() -> None:
+    sent: list[httpx.Request] = []
+    tools = make_tools(lambda _: httpx.Response(200, json=CUSTOMER_JSON), sent)
+
+    customer = tools.get_customer({})
+
+    assert customer.email == "priya.shah@example.com"
+    assert sent[0].url.path == "/api/v1/me/customer"
+    assert sent[0].headers["X-Service-Key"] == SERVICE_KEY
+    assert sent[0].headers["X-Customer-Id"] == str(TICKET_CUSTOMER)
+
+
+def test_model_supplied_customer_id_is_rejected_and_nothing_is_sent() -> None:
+    sent: list[httpx.Request] = []
+    tools = make_tools(lambda _: httpx.Response(200, json=CUSTOMER_JSON), sent)
+
+    with pytest.raises(ToolError) as error:
+        tools.get_customer({"customer_id": str(OTHER_CUSTOMER)})
+
+    assert error.value.kind == "invalid_input"
+    assert sent == []
+
+
+def test_customer_id_hidden_next_to_valid_arguments_is_rejected() -> None:
+    sent: list[httpx.Request] = []
+    tools = make_tools(lambda _: httpx.Response(200, json=SUBSCRIPTION_JSON), sent)
+
+    with pytest.raises(ToolError) as error:
+        tools.get_subscriptions(
+            {"subscription_id": str(SUBSCRIPTION), "customer_id": str(OTHER_CUSTOMER)}
+        )
+
+    assert error.value.kind == "invalid_input"
+    assert sent == []
+
+
+def test_tool_input_schemas_have_no_customer_field() -> None:
+    for schema in (GetCustomerInput, GetSubscriptionsInput, GetOrdersInput):
+        properties = schema.model_json_schema().get("properties", {})
+        assert not any("customer" in name.lower() for name in properties)
+        assert "customer" not in json.dumps(properties).lower()
+
+
+def test_subscription_lookup_uses_path_id_and_session_customer_header() -> None:
+    sent: list[httpx.Request] = []
+    tools = make_tools(lambda _: httpx.Response(200, json=SUBSCRIPTION_JSON), sent)
+
+    subscriptions = tools.get_subscriptions({"subscription_id": str(SUBSCRIPTION)})
+
+    assert [s.plan_code for s in subscriptions] == ["pro-monthly"]
+    assert sent[0].url.path == f"/api/v1/me/subscriptions/{SUBSCRIPTION}"
+    assert sent[0].headers["X-Customer-Id"] == str(TICKET_CUSTOMER)
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"),
+    [(401, "unauthorized"), (403, "forbidden"), (404, "not_found"), (500, "backend_error")],
+)
+def test_http_errors_become_typed_tool_errors(status: int, kind: str) -> None:
+    tools = make_tools(lambda _: httpx.Response(status, json={"status": status}))
+
+    with pytest.raises(ToolError) as error:
+        tools.get_orders({})
+
+    assert error.value.kind == kind
+
+
+def test_timeout_is_a_backend_error() -> None:
+    def timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow", request=request)
+
+    with pytest.raises(ToolError) as error:
+        make_tools(timeout).get_customer({})
+
+    assert error.value.kind == "backend_error"
+
+
+def test_unexpected_response_shape_is_a_backend_error() -> None:
+    tools = make_tools(lambda _: httpx.Response(200, json={"unexpected": True}))
+
+    with pytest.raises(ToolError) as error:
+        tools.get_customer({})
+
+    assert error.value.kind == "backend_error"
+
+
+def test_settings_refuse_to_load_without_url_or_key() -> None:
+    with pytest.raises(RuntimeError):
+        SupportCoreSettings.from_env({"SUPPORT_CORE_URL": "http://support-core"})
+    with pytest.raises(RuntimeError):
+        SupportCoreSettings.from_env({"SUPPORT_CORE_SERVICE_API_KEY": SERVICE_KEY})
