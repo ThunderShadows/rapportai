@@ -30,7 +30,13 @@ def main(argv: list[str]) -> int:
                 + (f" ({result.handoff_reason})" if result.handoff_reason else "")
             )
             print("trace:", " -> ".join(result.trace))
-            print("answer:", result.answer)
+            if result.draft is not None:
+                print("findings:", result.draft.findings)
+                for action in result.draft.recommended_actions:
+                    print("recommended:", action.model_dump_json(exclude_none=True))
+                print("suggested reply (for a human to send):", result.draft.customer_reply)
+            else:
+                print("customer message:", result.answer)
     finally:
         client.close()
     return 0

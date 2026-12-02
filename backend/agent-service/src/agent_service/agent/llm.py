@@ -126,10 +126,41 @@ class ModelTurn(BaseModel):
     text: str = ""
 
 
+ActionName = Literal[
+    "issue_refund", "change_plan", "cancel_subscription", "add_note", "escalate_to_human"
+]
+
+
+class RecommendedAction(BaseModel):
+    """Something a human should do. The agent has not done it."""
+
+    action: ActionName
+    amount_cents: int | None = None
+    order_id: str | None = None
+    subscription_id: str | None = None
+    reason: str = ""
+    needs_approval: bool = True
+
+
+class DraftResponse(BaseModel):
+    """An internal draft for a human support agent, not a message sent to the customer."""
+
+    findings: str = Field(description="What the account data shows: amounts, dates, statuses.")
+    recommended_actions: list[RecommendedAction] = Field(
+        default_factory=list, description="Actions a human should consider. None were taken."
+    )
+    customer_reply: str = Field(
+        description="A suggested reply the human may send. It must not say any action was "
+        "taken, submitted or is in progress."
+    )
+
+
 class LlmPort(Protocol):
     def triage(self, ticket_prompt: str) -> TriageResult: ...
 
     def investigate_turn(self, messages: Sequence[BaseMessage]) -> ModelTurn: ...
+
+    def draft(self, messages: Sequence[BaseMessage]) -> DraftResponse: ...
 
 
 class ChatModelLlm:
@@ -138,6 +169,10 @@ class ChatModelLlm:
     def __init__(self, model: BaseChatModel, tool_specs: Sequence[dict[str, Any]]) -> None:
         self._triage = model.with_structured_output(TriageResult)
         self._investigator = model.bind_tools(list(tool_specs))
+        self._drafter = model.with_structured_output(DraftResponse)
+
+    def draft(self, messages: Sequence[BaseMessage]) -> DraftResponse:
+        return DraftResponse.model_validate(self._drafter.invoke(list(messages)))
 
     def triage(self, ticket_prompt: str) -> TriageResult:
         result = self._triage.invoke([HumanMessage(ticket_prompt)])

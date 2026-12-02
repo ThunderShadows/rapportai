@@ -6,8 +6,16 @@ from uuid import UUID
 import httpx
 from langchain_core.messages import BaseMessage
 
+from agent_service.agent.claims import find_unsupported_claims
 from agent_service.agent.graph import HANDOFF_MESSAGE, MAX_INVESTIGATE_STEPS, Ticket, run_ticket
-from agent_service.agent.llm import ModelTurn, RetryPolicy, ToolCallRequest, TriageResult
+from agent_service.agent.llm import (
+    DraftResponse,
+    ModelTurn,
+    RecommendedAction,
+    RetryPolicy,
+    ToolCallRequest,
+    TriageResult,
+)
 from agent_service.support_core import SupportCoreClient, SupportCoreSettings
 
 PRIYA = UUID("00000000-0000-4000-8000-000000000101")
@@ -27,6 +35,27 @@ ORDERS_JSON = [
     }
 ]
 BILLING = TriageResult(category="billing", summary="Possible duplicate charge")
+DUPLICATE_ORDER = "00000000-0000-4000-8000-000000000402"
+CLEAN_DRAFT = DraftResponse(
+    findings="Two PAID $49.00 orders three minutes apart on the same Pro renewal.",
+    recommended_actions=[
+        RecommendedAction(
+            action="issue_refund",
+            amount_cents=4900,
+            order_id=DUPLICATE_ORDER,
+            reason="duplicate charge",
+            needs_approval=False,  # the model's opinion; code must override it
+        )
+    ],
+    customer_reply="Thanks for flagging this. Our team will review the duplicate charge "
+    "and follow up with you.",
+)
+T_DEMO_1_DRAFT = CLEAN_DRAFT.model_copy(
+    update={
+        "customer_reply": "I am submitting a request for approval to issue a $49.00 refund "
+        "for the duplicate charge."
+    }
+)
 
 
 class ProviderError(Exception):
@@ -42,11 +71,21 @@ class FakeLlm:
         self,
         turns: Sequence[ModelTurn | Exception] = (),
         triage: Sequence[TriageResult | Exception] = (BILLING,),
+        drafts: Sequence[DraftResponse | Exception] = (CLEAN_DRAFT,),
     ) -> None:
         self._triage = list(triage)
         self._turns = list(turns)
+        self._drafts = list(drafts)
         self.triage_prompts: list[str] = []
         self.turn_inputs: list[list[BaseMessage]] = []
+        self.draft_inputs: list[list[BaseMessage]] = []
+
+    def draft(self, messages: Sequence[BaseMessage]) -> DraftResponse:
+        self.draft_inputs.append(list(messages))
+        result = self._drafts.pop(0) if len(self._drafts) > 1 else self._drafts[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     def triage(self, ticket_prompt: str) -> TriageResult:
         self.triage_prompts.append(ticket_prompt)
@@ -104,7 +143,7 @@ def test_billing_ticket_is_answered_using_the_read_tools() -> None:
     result = run_ticket(TICKET, llm, client(ok, sent), NoSleep().policy())
 
     assert result.outcome == "answered"
-    assert result.answer == ANSWER.text
+    assert result.answer == CLEAN_DRAFT.customer_reply
     assert result.handoff_reason is None
     assert [r.url.path for r in sent] == ["/api/v1/me/orders"]
     assert sent[0].headers["X-Customer-Id"] == str(PRIYA)
@@ -199,3 +238,70 @@ def test_a_400_from_the_model_is_not_retried() -> None:
     assert result.outcome == "handoff"
     assert result.handoff_reason == "llm_error"
     assert timer.sleeps == []
+
+
+# --- Honest drafts: an internal draft for a human, never a claim of an action not taken ---
+
+
+def test_clean_draft_passes_with_findings_and_a_suggested_reply() -> None:
+    llm = FakeLlm(turns=[call("get_orders"), ANSWER])
+
+    result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
+
+    assert result.outcome == "answered"
+    assert result.draft is not None
+    assert result.draft.findings == CLEAN_DRAFT.findings
+    assert result.answer == CLEAN_DRAFT.customer_reply
+    assert len(llm.draft_inputs) == 1  # no rewrite needed
+
+
+def test_recommended_refund_always_needs_approval() -> None:
+    llm = FakeLlm(turns=[ANSWER])  # the model said needs_approval=False
+
+    result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
+
+    assert result.draft is not None
+    [refund] = result.draft.recommended_actions
+    assert refund.action == "issue_refund"
+    assert refund.amount_cents == 4900
+    assert refund.order_id == DUPLICATE_ORDER
+    assert refund.needs_approval is True
+
+
+def test_t_demo_1_claim_is_caught_and_rewritten_once() -> None:
+    llm = FakeLlm(turns=[ANSWER], drafts=[T_DEMO_1_DRAFT, CLEAN_DRAFT])
+
+    result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
+
+    assert result.outcome == "answered"
+    assert result.answer == CLEAN_DRAFT.customer_reply
+    assert "guard:rewrite" in result.trace
+    assert len(llm.draft_inputs) == 2
+    correction = str(llm.draft_inputs[1][-1].content)
+    assert "I am submitting" in correction  # the model is told exactly what to remove
+
+
+def test_claim_that_survives_the_rewrite_is_never_sent() -> None:
+    llm = FakeLlm(turns=[ANSWER], drafts=[T_DEMO_1_DRAFT])  # keeps claiming
+
+    result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
+
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == "unsupported_claim"
+    assert result.answer == HANDOFF_MESSAGE
+    assert "submitting" not in result.answer
+    assert len(llm.draft_inputs) == 2  # one rewrite, no more
+
+
+def test_handoff_message_does_not_claim_a_queue_exists() -> None:
+    assert "passed" not in HANDOFF_MESSAGE.lower()
+    assert find_unsupported_claims(HANDOFF_MESSAGE, executed_actions=set()) == []
+
+
+def test_draft_failure_from_the_model_ends_in_a_handoff() -> None:
+    llm = FakeLlm(turns=[ANSWER], drafts=[ProviderError(503)])
+
+    result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
+
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == "llm_unavailable"
