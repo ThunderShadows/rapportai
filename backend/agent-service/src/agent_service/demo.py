@@ -8,10 +8,11 @@ Needs SUPPORT_CORE_URL, SUPPORT_CORE_SERVICE_API_KEY, LLM_PROVIDER, LLM_MODEL an
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from agent_service.agent.graph import TOOL_SPECS, Ticket, run_ticket
-from agent_service.agent.llm import ChatModelLlm, get_chat_model
+from agent_service.agent.llm import ChatModelLlm, get_chat_model, get_fallback_chat_model
 from agent_service.support_core import SupportCoreClient, SupportCoreSettings
 
 DEFAULT_TICKETS = Path(__file__).resolve().parents[2] / "demo" / "tickets.json"
@@ -21,15 +22,32 @@ def main(argv: list[str]) -> int:
     path = Path(argv[1]) if len(argv) > 1 else DEFAULT_TICKETS
     client = SupportCoreClient(SupportCoreSettings.from_env(os.environ))
     llm = ChatModelLlm(get_chat_model(os.environ), TOOL_SPECS)
+    llm_name = f"{os.environ['LLM_PROVIDER']}/{os.environ['LLM_MODEL']}"
+    configured = get_fallback_chat_model(os.environ)
+    fallback = ChatModelLlm(configured[0], TOOL_SPECS) if configured else None
+    fallback_name = configured[1] if configured else "none"
+    print(f"primary: {llm_name} | fallback: {fallback_name}")
     try:
         for raw in json.loads(path.read_text()):
             ticket = Ticket.model_validate(raw)
-            result = run_ticket(ticket, llm, client)
+            started = time.monotonic()
+            result = run_ticket(
+                ticket,
+                llm,
+                client,
+                fallback=fallback,
+                llm_name=llm_name,
+                fallback_name=fallback_name,
+            )
+            elapsed = time.monotonic() - started
             print(
                 f"\n=== {ticket.ticket_id} -> {result.outcome}"
                 + (f" ({result.handoff_reason})" if result.handoff_reason else "")
+                + f" in {elapsed:.1f} s"
             )
             print("trace:", " -> ".join(result.trace))
+            for c in result.llm_calls:
+                print(f"llm_call: {c.step:<11} {c.model:<24} {c.outcome:<7} {c.seconds:5.2f} s")
             if result.draft is not None:
                 print("findings:", result.draft.findings)
                 for action in result.draft.recommended_actions:

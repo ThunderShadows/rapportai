@@ -4,6 +4,7 @@ from collections.abc import Callable, Sequence
 from uuid import UUID
 
 import httpx
+import pytest
 from langchain_core.messages import BaseMessage
 
 from agent_service.agent.claims import find_unsupported_claims
@@ -305,3 +306,97 @@ def test_draft_failure_from_the_model_ends_in_a_handoff() -> None:
 
     assert result.outcome == "handoff"
     assert result.handoff_reason == "llm_unavailable"
+
+
+# --- Fallback model (F1-A: switch at once; F2: stay on it for the rest of the ticket) ---
+
+PRIMARY = "google/gemini-test"
+FALLBACK = "xai/grok-test"
+
+
+def run_with_fallback(primary: FakeLlm, fallback: FakeLlm, timer: NoSleep | None = None):  # type: ignore[no-untyped-def]
+    return run_ticket(
+        TICKET,
+        primary,
+        client(ok, []),
+        (timer or NoSleep()).policy(),
+        fallback=fallback,
+        llm_name=PRIMARY,
+        fallback_name=FALLBACK,
+    )
+
+
+def test_primary_quota_429_switches_to_the_fallback_for_the_rest_of_the_ticket() -> None:
+    primary = FakeLlm(triage=[ProviderError(429)])
+    fallback = FakeLlm(turns=[call("get_orders"), ANSWER])
+
+    result = run_with_fallback(primary, fallback)
+
+    assert result.outcome == "answered"
+    assert f"llm:fallback({PRIMARY} -> {FALLBACK}, reason=429)" in result.trace
+    assert [(c.step, c.model, c.outcome) for c in result.llm_calls] == [
+        ("triage", PRIMARY, "429"),
+        ("triage", FALLBACK, "ok"),
+        ("investigate", FALLBACK, "ok"),
+        ("investigate", FALLBACK, "ok"),
+        ("draft", FALLBACK, "ok"),
+    ]
+    assert len(primary.triage_prompts) == 1  # one call, no retries on the primary
+    assert primary.turn_inputs == [] and primary.draft_inputs == []  # stays on the fallback
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (ProviderError(502), "502"),
+        (ProviderError(503), "503"),
+        (ProviderError(504), "504"),
+        (TimeoutError("slow"), "timeout"),
+    ],
+)
+def test_gateway_errors_and_timeouts_switch_too(error: Exception, reason: str) -> None:
+    result = run_with_fallback(FakeLlm(triage=[error]), FakeLlm(turns=[ANSWER]))
+
+    assert result.outcome == "answered"
+    assert f"llm:fallback({PRIMARY} -> {FALLBACK}, reason={reason})" in result.trace
+
+
+def test_switch_in_the_middle_of_a_ticket() -> None:
+    primary = FakeLlm(turns=[ProviderError(503)])
+    fallback = FakeLlm(turns=[ANSWER])
+
+    result = run_with_fallback(primary, fallback)
+
+    assert result.outcome == "answered"
+    assert [(c.step, c.model, c.outcome) for c in result.llm_calls] == [
+        ("triage", PRIMARY, "ok"),
+        ("investigate", PRIMARY, "503"),
+        ("investigate", FALLBACK, "ok"),
+        ("draft", FALLBACK, "ok"),
+    ]
+
+
+def test_both_models_unavailable_hands_off_like_before() -> None:
+    timer = NoSleep()
+    primary = FakeLlm(triage=[ProviderError(503)])
+    fallback = FakeLlm(triage=[ProviderError(503)])
+
+    result = run_with_fallback(primary, fallback, timer)
+
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == "llm_unavailable"
+    assert len(primary.triage_prompts) == 1
+    assert len(fallback.triage_prompts) == 2  # one call plus one retry on the fallback
+    assert len(timer.sleeps) == 1
+
+
+@pytest.mark.parametrize("code", [400, 401, 403, 404, 500])
+def test_client_errors_and_500_never_switch(code: int) -> None:
+    fallback = FakeLlm(turns=[ANSWER])
+
+    result = run_with_fallback(FakeLlm(triage=[ProviderError(code)]), fallback)
+
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == "llm_error"
+    assert fallback.triage_prompts == []
+    assert not any(step.startswith("llm:fallback") for step in result.trace)
