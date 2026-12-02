@@ -12,6 +12,7 @@ from agent_service.agent.llm import (
     RetryPolicy,
     call_with_retries,
     get_chat_model,
+    get_fallback_chat_model,
     provider_status,
 )
 
@@ -182,11 +183,67 @@ def test_real_xai_bad_request_is_not_retried() -> None:
     assert clock.sleeps == []
 
 
-def test_xai_timeout_is_not_retried() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        openai.APITimeoutError(request=XAI_REQUEST),
+        httpx2.ReadTimeout("slow"),
+        TimeoutError("slow"),
+        xai_status_error(openai.InternalServerError, 502),
+        xai_status_error(openai.InternalServerError, 503),
+        xai_status_error(openai.InternalServerError, 504),
+    ],
+)
+def test_timeouts_and_gateway_errors_are_transient(error: Exception) -> None:
+    clock = Clock()
+
+    assert call_with_retries(failing(error), clock.policy()) == "ok"
+    assert len(clock.sleeps) == 1
+
+
+def test_a_500_is_not_transient() -> None:
     clock = Clock()
 
     with pytest.raises(LlmUnavailable) as error:
-        call_with_retries(failing(openai.APITimeoutError(request=XAI_REQUEST)), clock.policy())
+        call_with_retries(
+            failing(xai_status_error(openai.InternalServerError, 500)), clock.policy()
+        )
 
     assert error.value.reason == "llm_error"
     assert clock.sleeps == []
+
+
+def test_one_call_timeout_for_both_providers_fits_twice_in_the_step_budget() -> None:
+    google = get_chat_model(
+        {"LLM_PROVIDER": "google", "LLM_MODEL": "some-model", "GOOGLE_API_KEY": "test-key"}
+    )
+    xai = get_chat_model(XAI_ENV)
+
+    assert isinstance(google, ChatGoogleGenerativeAI)
+    assert isinstance(xai, ChatXAI)
+    assert google.timeout == LLM_REQUEST_TIMEOUT_S == xai.request_timeout == 15.0
+    assert RetryPolicy().budget_s == 40.0
+    assert 2 * LLM_REQUEST_TIMEOUT_S < RetryPolicy().budget_s  # primary + fallback fit
+
+
+def test_no_fallback_configured_means_none() -> None:
+    assert get_fallback_chat_model({"LLM_PROVIDER": "google", "LLM_MODEL": "m"}) is None
+
+
+def test_half_configured_fallback_refuses_to_start() -> None:
+    with pytest.raises(RuntimeError):
+        get_fallback_chat_model({"LLM_FALLBACK_PROVIDER": "xai"})
+    with pytest.raises(RuntimeError):  # configured, but its key is missing
+        get_fallback_chat_model({"LLM_FALLBACK_PROVIDER": "xai", "LLM_FALLBACK_MODEL": "grok-test"})
+
+
+def test_configured_fallback_builds_that_provider_with_our_settings() -> None:
+    result = get_fallback_chat_model(
+        {"LLM_FALLBACK_PROVIDER": "xai", "LLM_FALLBACK_MODEL": "grok-test", "XAI_API_KEY": "k"}
+    )
+
+    assert result is not None
+    model, name = result
+    assert isinstance(model, ChatXAI)
+    assert name == "xai/grok-test"
+    assert model.max_retries == 0

@@ -13,15 +13,16 @@ from uuid import UUID
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from agent_service.agent.claims import find_unsupported_claims
 from agent_service.agent.llm import (
     DraftResponse,
+    LlmCall,
     LlmPort,
+    LlmRouter,
     LlmUnavailable,
     RetryPolicy,
-    call_with_retries,
 )
 from agent_service.errors import ToolError
 from agent_service.support_core import SupportCoreClient
@@ -109,6 +110,7 @@ class AgentResult(BaseModel):
     steps: int
     trace: list[str]
     draft: DraftResponse | None = None  # set only when outcome == "answered"
+    llm_calls: list[LlmCall] = Field(default_factory=list)  # every model call, in order
 
 
 class AgentState(TypedDict, total=False):
@@ -142,9 +144,19 @@ def _to_json(result: Any) -> str:
 
 
 def run_ticket(
-    ticket: Ticket, llm: LlmPort, client: SupportCoreClient, retry: RetryPolicy | None = None
+    ticket: Ticket,
+    llm: LlmPort,
+    client: SupportCoreClient,
+    retry: RetryPolicy | None = None,
+    *,
+    fallback: LlmPort | None = None,
+    llm_name: str = "primary",
+    fallback_name: str = "fallback",
 ) -> AgentResult:
     policy = retry or RetryPolicy()
+    router = LlmRouter(
+        llm, policy, primary_name=llm_name, fallback=fallback, fallback_name=fallback_name
+    )
     # The customer comes from the ticket here, once, before the model sees anything.
     tools = ReadTools(
         client, TicketContext(ticket_id=ticket.ticket_id, customer_id=ticket.customer_id)
@@ -161,10 +173,10 @@ def run_ticket(
     def triage(state: AgentState) -> AgentState:
         prompt = f"{TRIAGE_INSTRUCTIONS}\n\n{_ticket_block(ticket.text)}"
         try:
-            result = call_with_retries(lambda: llm.triage(prompt), policy)
+            result = router.run("triage", lambda model: model.triage(prompt))
         except LlmUnavailable as exc:
-            return {"handoff_reason": exc.reason}
-        trace = [*state["trace"], f"triage:{result.category}"]
+            return {"trace": [*state["trace"], *router.take_events()], "handoff_reason": exc.reason}
+        trace = [*state["trace"], *router.take_events(), f"triage:{result.category}"]
         if result.category != "billing":
             return {"trace": trace, "handoff_reason": "out_of_scope"}
         messages: list[BaseMessage] = [
@@ -176,18 +188,21 @@ def run_ticket(
     def investigate(state: AgentState) -> AgentState:
         steps = state["steps"] + 1
         try:
-            turn = call_with_retries(lambda: llm.investigate_turn(state["messages"]), policy)
+            turn = router.run(
+                "investigate", lambda model: model.investigate_turn(state["messages"])
+            )
         except LlmUnavailable as exc:
-            return {"steps": steps, "handoff_reason": exc.reason}
+            trace = [*state["trace"], *router.take_events()]
+            return {"steps": steps, "trace": trace, "handoff_reason": exc.reason}
+        trace = [*state["trace"], *router.take_events()]
 
         if not turn.tool_calls:
             if not turn.text.strip():
-                return {"steps": steps, "handoff_reason": "empty_answer"}
-            return {"steps": steps, "notes": turn.text}
+                return {"steps": steps, "trace": trace, "handoff_reason": "empty_answer"}
+            return {"steps": steps, "trace": trace, "notes": turn.text}
 
         calls = [{"id": c.id, "name": c.name, "args": c.args} for c in turn.tool_calls]
         messages = [*state["messages"], AIMessage(content=turn.text, tool_calls=calls)]
-        trace = list(state["trace"])
         for call in turn.tool_calls:
             handler = handlers.get(call.name)  # allow-list: only the read tools exist
             if handler is None:
@@ -217,18 +232,20 @@ def run_ticket(
         ]
         executed: frozenset[str] = frozenset()  # v1 has only read tools: no action ever runs
         try:
-            draft = call_with_retries(lambda: llm.draft(messages), policy)
+            draft = router.run("draft", lambda model: model.draft(messages))
+            trace.extend(router.take_events())
             claims = find_unsupported_claims(draft.customer_reply, executed)
             if claims:
                 # One rewrite with an explicit correction; a second claim is never sent.
                 trace.append("guard:rewrite")
                 correction = HumanMessage(CORRECTION_INSTRUCTIONS.format(claims="; ".join(claims)))
                 retry_messages = [*messages, correction]
-                draft = call_with_retries(lambda: llm.draft(retry_messages), policy)
+                draft = router.run("draft", lambda model: model.draft(retry_messages))
+                trace.extend(router.take_events())
                 if find_unsupported_claims(draft.customer_reply, executed):
                     return {"trace": trace, "handoff_reason": "unsupported_claim"}
         except LlmUnavailable as exc:
-            return {"trace": trace, "handoff_reason": exc.reason}
+            return {"trace": [*trace, *router.take_events()], "handoff_reason": exc.reason}
         draft = _require_approval(draft)
         return {"trace": trace, "draft": draft, "answer": draft.customer_reply}
 
@@ -272,4 +289,5 @@ def run_ticket(
         steps=final.get("steps", 0),
         trace=final.get("trace", []),
         draft=None if reason else final.get("draft"),
+        llm_calls=router.calls,
     )
