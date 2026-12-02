@@ -1,9 +1,13 @@
 """LLM factory and retry policy: retry only 429/503, bounded, never retry client errors."""
 
+import httpx2  # openai 3.x builds its errors on httpx2
+import openai
 import pytest
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_xai import ChatXAI
 
 from agent_service.agent.llm import (
+    LLM_REQUEST_TIMEOUT_S,
     LlmUnavailable,
     RetryPolicy,
     call_with_retries,
@@ -133,3 +137,56 @@ def test_get_chat_model_disables_the_library_retries() -> None:
 
     assert isinstance(model, ChatGoogleGenerativeAI)
     assert model.max_retries == 0  # our RetryPolicy is the only retry layer
+
+
+# --- xAI (Grok) provider -------------------------------------------------------------------
+
+XAI_ENV = {"LLM_PROVIDER": "xai", "LLM_MODEL": "grok-test", "XAI_API_KEY": "test-key"}
+XAI_REQUEST = httpx2.Request("POST", "https://api.x.ai/v1/chat/completions")
+
+
+def xai_status_error(cls: type[openai.APIStatusError], status: int) -> openai.APIStatusError:
+    response = httpx2.Response(status, request=XAI_REQUEST)
+    return cls(f"status {status}", response=response, body=None)
+
+
+def test_xai_refuses_to_start_without_its_key() -> None:
+    with pytest.raises(RuntimeError):
+        get_chat_model({"LLM_PROVIDER": "xai", "LLM_MODEL": "grok-test"})
+
+
+def test_xai_model_uses_our_retry_policy_and_an_explicit_timeout() -> None:
+    model = get_chat_model(XAI_ENV)
+
+    assert isinstance(model, ChatXAI)
+    assert model.model_name == "grok-test"  # never the library's built-in default model
+    assert model.max_retries == 0
+    assert model.request_timeout == LLM_REQUEST_TIMEOUT_S
+
+
+def test_real_xai_rate_limit_error_is_retried() -> None:
+    clock = Clock()
+    error = xai_status_error(openai.RateLimitError, 429)
+
+    assert call_with_retries(failing(error), clock.policy()) == "ok"
+    assert len(clock.sleeps) == 1
+
+
+def test_real_xai_bad_request_is_not_retried() -> None:
+    clock = Clock()
+
+    with pytest.raises(LlmUnavailable) as error:
+        call_with_retries(failing(xai_status_error(openai.BadRequestError, 400)), clock.policy())
+
+    assert error.value.reason == "llm_error"
+    assert clock.sleeps == []
+
+
+def test_xai_timeout_is_not_retried() -> None:
+    clock = Clock()
+
+    with pytest.raises(LlmUnavailable) as error:
+        call_with_retries(failing(openai.APITimeoutError(request=XAI_REQUEST)), clock.policy())
+
+    assert error.value.reason == "llm_error"
+    assert clock.sleeps == []
