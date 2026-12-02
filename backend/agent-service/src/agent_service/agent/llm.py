@@ -10,7 +10,7 @@ from typing import Any, Literal, Protocol
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 # --- Provider factory -------------------------------------------------------------------------
 
@@ -35,7 +35,27 @@ def get_chat_model(environ: Mapping[str, str]) -> BaseChatModel:
         # max_retries=0: the library's own retries are off, so RetryPolicy is the only retry layer.
         return ChatGoogleGenerativeAI(model=model, api_key=api_key, max_retries=0, temperature=0)
 
+    if provider == "xai":
+        api_key = environ.get("XAI_API_KEY", "").strip()
+        if not api_key:
+            raise RuntimeError("XAI_API_KEY must be set when LLM_PROVIDER=xai")
+        from langchain_xai import ChatXAI
+
+        # ChatXAI defaults: model="grok-4", max_retries=None (the OpenAI client's own retries),
+        # timeout=None (the client's long default). Override all three explicitly.
+        return ChatXAI(
+            model=model,
+            api_key=SecretStr(api_key),  # masked in logs and repr
+            max_retries=0,
+            timeout=LLM_REQUEST_TIMEOUT_S,
+            temperature=0,
+        )
+
     raise RuntimeError(f"Unsupported LLM_PROVIDER: {provider}")
+
+
+# Per-request timeout (seconds) for providers whose client defaults are long.
+LLM_REQUEST_TIMEOUT_S = 30.0
 
 
 # --- Retry policy -----------------------------------------------------------------------------
