@@ -1,0 +1,121 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "agent-service",
+    "version": "0.1.0",
+    "description": "/healthz is always available. /api/v1/tickets/run exists only when LLM_PROVIDER=fake. /api/v1/demo and /console exist only when DEMO_CONSOLE=true. The fake model does not call a provider."
+  },
+  "servers": [{ "url": "http://127.0.0.1:8000" }],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "description": "Process is up.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["status"],
+                  "properties": { "status": { "type": "string", "example": "ok" } }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/demo/health": {
+      "get": {
+        "operationId": "demoHealth",
+        "responses": {
+          "200": {
+            "description": "Agent liveness plus whether support-core health returned 200.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["agent", "support_core"],
+                  "properties": {
+                    "agent": { "type": "string" },
+                    "support_core": { "type": "string", "enum": ["up", "down"] }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/demo/account/{customerId}": {
+      "get": {
+        "operationId": "demoAccount",
+        "parameters": [
+          { "name": "customerId", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": { "description": "Customer, subscriptions, and orders for the console." },
+          "404": { "description": "No such customer." },
+          "422": { "description": "customerId is not a UUID." }
+        }
+      }
+    },
+    "/api/v1/tickets/run": {
+      "post": {
+        "operationId": "runTicket",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/Ticket" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "answered, or handoff. A refund recommendation has needs_approval true.",
+            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/AgentResult" } } }
+          },
+          "422": { "description": "Body failed validation." }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Ticket": {
+        "type": "object",
+        "required": ["ticket_id", "customer_id", "text"],
+        "properties": {
+          "ticket_id": { "type": "string" },
+          "customer_id": { "type": "string", "format": "uuid" },
+          "text": { "type": "string" }
+        }
+      },
+      "RecommendedAction": {
+        "type": "object",
+        "required": ["action", "needs_approval"],
+        "properties": {
+          "action": { "type": "string" },
+          "amount_cents": { "type": "integer", "nullable": true },
+          "order_id": { "type": "string", "nullable": true },
+          "reason": { "type": "string" },
+          "needs_approval": { "type": "boolean" }
+        }
+      },
+      "AgentResult": {
+        "type": "object",
+        "required": ["outcome", "answer", "steps", "trace"],
+        "properties": {
+          "outcome": { "type": "string", "enum": ["answered", "handoff"] },
+          "answer": { "type": "string" },
+          "handoff_reason": { "type": "string", "nullable": true },
+          "steps": { "type": "integer" },
+          "trace": { "type": "array", "items": { "type": "string" } },
+          "draft": { "type": "object", "nullable": true }
+        }
+      }
+    }
+  }
+}

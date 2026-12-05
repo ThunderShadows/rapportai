@@ -63,5 +63,13 @@ class SupportCoreClient:
         except ValueError as exc:
             raise ToolError("backend_error", "support-core returned a non-JSON body") from exc
 
+    def probe(self, path: str) -> int | None:
+        """GET a path that is not customer-scoped. None when the connection fails."""
+        try:
+            response = self._http.get(path)
+        except httpx.HTTPError:
+            return None
+        return response.status_code
+
     def close(self) -> None:
         self._http.close()
