@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RapportAI Support Console</title>
+    <link rel="stylesheet" href="/console/styles.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div>
+        <p class="eyebrow">RapportAI</p>
+        <h1>Support Console</h1>
+      </div>
+      <div class="status" aria-label="Service status">
+        <span>Agent <strong id="agent-status" data-testid="agent-status" data-state="checking">checking</strong></span>
+        <span>System of record <strong id="support-core-status" data-testid="support-core-status" data-state="checking">checking</strong></span>
+      </div>
+    </header>
+
+    <main>
+      <section class="card">
+        <h2>Account</h2>
+        <p class="hint">Read-only. The browser never sends the service key; this page asks the agent to proxy the read.</p>
+        <div class="seeds" role="group" aria-label="Seeded customers">
+          <button type="button" data-testid="seed-priya" data-customer-id="00000000-0000-4000-8000-000000000101">Priya Shah</button>
+          <button type="button" data-testid="seed-arjun" data-customer-id="00000000-0000-4000-8000-000000000102">Arjun Mehta</button>
+          <button type="button" data-testid="seed-lena" data-customer-id="00000000-0000-4000-8000-000000000103">Lena Fischer</button>
+          <button type="button" data-testid="seed-sam" data-customer-id="00000000-0000-4000-8000-000000000104">Sam Okafor</button>
+          <button type="button" data-testid="seed-mei" data-customer-id="00000000-0000-4000-8000-000000000105">Mei Tanaka</button>
+        </div>
+        <form id="lookup-form">
+          <label for="customer-id">Customer id</label>
+          <div class="row">
+            <input id="customer-id" name="customerId" autocomplete="off" spellcheck="false" />
+            <button type="submit">Look up</button>
+          </div>
+        </form>
+        <p id="lookup-error" data-testid="lookup-error" class="error" hidden></p>
+        <div id="account" data-testid="account" hidden>
+          <h3 id="customer-name" data-testid="customer-name"></h3>
+          <p id="customer-email" data-testid="customer-email"></p>
+          <h4>Subscriptions</h4>
+          <ul id="plans"></ul>
+          <h4>Orders</h4>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Order</th>
+                  <th>Status</th>
+                  <th>Amount</th>
+                </tr>
+              </thead>
+              <tbody id="orders"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Investigation</h2>
+        <p class="hint">Runs the ticket on the fake model. Refunds are recommended, not issued.</p>
+        <form id="ticket-form">
+          <label for="ticket-text">Ticket text</label>
+          <textarea id="ticket-text" data-testid="ticket-text" rows="4"></textarea>
+          <button type="submit">Run investigation</button>
+        </form>
+        <p id="ticket-error" data-testid="ticket-error" class="error" hidden></p>
+        <div id="ticket-result" data-testid="ticket-result" hidden>
+          <dl>
+            <div>
+              <dt>Outcome</dt>
+              <dd id="ticket-outcome" data-testid="ticket-outcome"></dd>
+            </div>
+            <div>
+              <dt>Handoff reason</dt>
+              <dd id="handoff-reason" data-testid="handoff-reason"></dd>
+            </div>
+          </dl>
+          <h4>Findings</h4>
+          <p id="findings" data-testid="findings"></p>
+          <h4>Recommended actions</h4>
+          <ul id="actions"></ul>
+          <h4>Suggested reply</h4>
+          <p id="customer-reply" data-testid="customer-reply"></p>
+        </div>
+      </section>
+    </main>
+    <footer>Demo console. Enabled only when DEMO_CONSOLE is set. No writes.</footer>
+    <script src="/console/app.js" defer></script>
+  </body>
+</html>
