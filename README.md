@@ -17,20 +17,33 @@ Everything below is on `main` and covered by tests.
 - **Session-scoped read endpoints.** `GET /api/v1/me/customer`, `/subscriptions`, `/orders` and
   their by-id variants. The customer comes from the session headers, not the request path.
   Asking for another customer's order or subscription returns 403.
-- **Typed tool layer.** The agent's tools (`get_customer`, `get_subscriptions`, `get_orders`)
-  take validated inputs with no customer field. The customer is taken from the ticket, so the
-  model cannot choose it.
-- **The agent flow.** intake → triage → investigate (read tools, a fixed step limit) → draft,
-  or a handoff to a human with a recorded reason. Non-billing tickets, tool errors, unknown
-  tools and the step limit all end in a handoff.
+- **Policy search.** `GET /api/v1/kb/search?q=&k=` searches three example policies (refunds,
+  plan changes, duplicate charges) with Postgres full-text search and returns the best matches
+  with a score.
+- **Typed tool layer.** The agent's tools (`get_customer`, `get_subscriptions`, `get_orders`,
+  `search_kb`) take validated inputs with no customer field. The customer is taken from the
+  ticket, so the model cannot choose it. For `search_kb` the model gives only the question;
+  the number of results is fixed in code.
+- **The agent flow.** intake → triage → retrieve → investigate (read tools, a fixed step
+  limit) → draft, or a handoff to a human with a recorded reason. In the retrieve step, code
+  always searches the policies with the triage summary and gives the results to the model.
+  Non-billing tickets, tool errors, unknown tools and the step limit all end in a handoff.
 - **Drafts, not actions.** A draft has findings, recommended actions and a suggested reply.
   Refunds, plan changes and cancellations are always marked as needing approval. A guard
   checks that the reply doesn't claim an action was taken. If it does, the draft is rewritten
   once, and if it still does, the ticket is handed off.
+- **Policy citations.** A recommended refund or plan change must cite a policy that was
+  retrieved for that ticket. A citation of anything else gets one rewrite, then a handoff. A
+  refund or plan change with no policy is handed off, including when the search fails.
 - **Swappable LLM provider.** Gemini or Grok, chosen in `.env`. Timeouts, 429s and
   502/503/504s are retried with backoff inside a time budget. An optional fallback model takes
   over for the rest of the ticket if the main one fails. If no model is available, the ticket
   is handed off.
+
+In one live run on the three demo tickets (a check, not an eval): the duplicate-charge draft
+recommended refunding the second charge, citing the duplicate-charge policy, with approval
+required; the plan-upgrade draft cited the plan-change policy; the failed-renewal draft, which no
+policy covers, cited nothing and recommended only a note.
 
 There is no approval flow, no write action and no UI yet. A human reads the draft and decides.
 
@@ -64,8 +77,8 @@ set -a && . ../../.env && set +a
 uv run python -m agent_service.demo
 ```
 
-Each ticket prints its outcome, the steps it took, each model call, and the draft (or the
-handoff reason).
+Each ticket prints its outcome, the steps it took, each model call, and the draft with the
+policies it cites (or the handoff reason).
 
 `SPRING_PROFILES_ACTIVE=dev` loads a small demo dataset. Without it, the database starts empty.
 
@@ -94,7 +107,7 @@ cd backend/agent-service && uv run pytest -q && uv run ruff check . && uv run my
 
 Planned, not built:
 
-- `search_kb`: search written support policies (Postgres full-text first, then hybrid search).
+- Hybrid policy search (full-text plus pgvector) over more policy documents.
 - Write actions (`add_note`, `issue_refund`, `change_plan`, `cancel_subscription`,
   `escalate_to_human`) with idempotency keys, so a retried write happens only once.
 - A handoff queue and an approval flow for sensitive actions.
