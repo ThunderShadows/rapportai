@@ -5,7 +5,9 @@ from agent_service.tools.schemas import (
     GetCustomerInput,
     GetOrdersInput,
     GetSubscriptionsInput,
+    KbHit,
     Order,
+    SearchKbInput,
     Subscription,
 )
 
@@ -14,8 +16,10 @@ __all__ = [
     "GetCustomerInput",
     "GetOrdersInput",
     "GetSubscriptionsInput",
+    "KbHit",
     "Order",
     "ReadTools",
+    "SearchKbInput",
     "Subscription",
     "TicketContext",
     "ToolError",

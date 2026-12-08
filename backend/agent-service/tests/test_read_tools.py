@@ -13,6 +13,7 @@ from agent_service.tools import (
     GetOrdersInput,
     GetSubscriptionsInput,
     ReadTools,
+    SearchKbInput,
     TicketContext,
     ToolError,
 )
@@ -92,7 +93,7 @@ def test_customer_id_hidden_next_to_valid_arguments_is_rejected() -> None:
 
 
 def test_tool_input_schemas_have_no_customer_field() -> None:
-    for schema in (GetCustomerInput, GetSubscriptionsInput, GetOrdersInput):
+    for schema in (GetCustomerInput, GetSubscriptionsInput, GetOrdersInput, SearchKbInput):
         properties = schema.model_json_schema().get("properties", {})
         assert not any("customer" in name.lower() for name in properties)
         assert "customer" not in json.dumps(properties).lower()
@@ -146,3 +147,46 @@ def test_settings_refuse_to_load_without_url_or_key() -> None:
         SupportCoreSettings.from_env({"SUPPORT_CORE_URL": "http://support-core"})
     with pytest.raises(RuntimeError):
         SupportCoreSettings.from_env({"SUPPORT_CORE_SERVICE_API_KEY": SERVICE_KEY})
+
+
+# --- search_kb: the model gives only the question; k is fixed in code ---
+
+KB_JSON = [
+    {
+        "slug": "duplicate-charge-policy",
+        "title": "Duplicate charges",
+        "body": "Example policy for a demo SaaS. ...",
+        "score": 0.49,
+    }
+]
+
+
+def test_search_kb_sends_the_question_with_k_fixed_at_3() -> None:
+    sent: list[httpx.Request] = []
+    tools = make_tools(lambda _: httpx.Response(200, json=KB_JSON), sent)
+
+    hits = tools.search_kb({"query": "charged twice"})
+
+    assert [h.slug for h in hits] == ["duplicate-charge-policy"]
+    assert sent[0].url.path == "/api/v1/kb/search"
+    assert sent[0].url.params["q"] == "charged twice"
+    assert sent[0].url.params["k"] == "3"
+    assert sent[0].headers["X-Service-Key"] == SERVICE_KEY
+
+
+@pytest.mark.parametrize("args", [{"query": "refund", "k": 5}, {"query": ""}, {}])
+def test_search_kb_rejects_model_chosen_k_and_empty_questions(args: dict[str, object]) -> None:
+    sent: list[httpx.Request] = []
+    tools = make_tools(lambda _: httpx.Response(200, json=KB_JSON), sent)
+
+    with pytest.raises(ToolError) as error:
+        tools.search_kb(args)
+
+    assert error.value.kind == "invalid_input"
+    assert sent == []
+
+
+def test_search_kb_with_no_match_is_an_empty_list() -> None:
+    tools = make_tools(lambda _: httpx.Response(200, json=[]))
+
+    assert tools.search_kb({"query": "reset my password"}) == []

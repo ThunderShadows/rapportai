@@ -36,6 +36,15 @@ class GetOrdersInput(ToolInput):
     )
 
 
+class SearchKbInput(ToolInput):
+    # Only the question. How many documents come back (k) is fixed in code, not by the model.
+    query: str = Field(
+        min_length=1,
+        max_length=500,
+        description="A short question about support policy, e.g. 'refund for a duplicate charge'.",
+    )
+
+
 # --- Outputs: parsed from support-core's JSON (camelCase on the wire). ---
 
 
@@ -68,3 +77,12 @@ class Order(ApiModel):
     currency: str
     status: str
     created_at: datetime
+
+
+class KbHit(ApiModel):
+    """One policy document from search_kb. The slug is what a draft cites."""
+
+    slug: str
+    title: str
+    body: str
+    score: float

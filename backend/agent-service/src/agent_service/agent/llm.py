@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import random
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -11,6 +12,8 @@ from typing import Any, Literal, Protocol
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import BaseMessage, HumanMessage
 from pydantic import BaseModel, Field, SecretStr
+
+logger = logging.getLogger(__name__)
 
 # --- Provider factory -------------------------------------------------------------------------
 
@@ -166,6 +169,12 @@ def call_with_retries[T](
             if on_attempt:
                 on_attempt(outcome)
             if outcome == "error":
+                # Class and HTTP status only: provider messages can echo request data.
+                logger.warning(
+                    "model call failed (not retried, no fallback): %s status=%s",
+                    type(exc).__name__,
+                    provider_status(exc),
+                )
                 raise LlmUnavailable(
                     "llm_error", f"model call failed ({type(exc).__name__})"
                 ) from exc
@@ -306,6 +315,9 @@ class RecommendedAction(BaseModel):
     order_id: str | None = None
     subscription_id: str | None = None
     reason: str = ""
+    policy: str | None = Field(
+        default=None, description="Slug of the search_kb policy document this action relies on."
+    )
     needs_approval: bool = True
 
 
@@ -319,6 +331,11 @@ class DraftResponse(BaseModel):
     customer_reply: str = Field(
         description="A suggested reply the human may send. It must not say any action was "
         "taken, submitted or is in progress."
+    )
+    cited_policies: list[str] = Field(
+        default_factory=list,
+        description="Slugs of every search_kb policy document this draft relies on. Only use "
+        "slugs that search_kb returned.",
     )
 
 
