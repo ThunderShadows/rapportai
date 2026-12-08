@@ -1,5 +1,5 @@
-"""Agent v1: intake -> triage -> retrieve (policies) -> investigate (read tools, bounded) -> respond,
-or a polite handoff.
+"""Agent v1: intake -> triage -> retrieve (policies) -> investigate (read tools, bounded)
+-> respond, or a polite handoff.
 
 Fail closed: any LLM failure, tool error, unknown tool or the step cap ends in a handoff to a
 human with a recorded reason. The agent never guesses an answer and never writes.
