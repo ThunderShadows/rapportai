@@ -1,5 +1,7 @@
 """LLM factory and retry policy: retry only 429/503, bounded, never retry client errors."""
 
+import logging
+
 import httpx2  # openai 3.x builds its errors on httpx2
 import openai
 import pytest
@@ -247,3 +249,24 @@ def test_configured_fallback_builds_that_provider_with_our_settings() -> None:
     assert isinstance(model, ChatXAI)
     assert name == "xai/grok-test"
     assert model.max_retries == 0
+
+
+def test_non_transient_errors_log_class_and_status_but_not_the_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    error = xai_status_error(openai.InternalServerError, 500)  # its message is "status 500"
+
+    with caplog.at_level(logging.WARNING, logger="agent_service.agent.llm"):
+        with pytest.raises(LlmUnavailable):
+            call_with_retries(failing(error), Clock().policy())
+
+    assert "InternalServerError" in caplog.text
+    assert "status=500" in caplog.text
+    assert "status 500" not in caplog.text  # provider messages may echo request data
+
+
+def test_transient_errors_are_not_logged_as_failures(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="agent_service.agent.llm"):
+        call_with_retries(failing(ProviderError(503)), Clock().policy())
+
+    assert caplog.text == ""

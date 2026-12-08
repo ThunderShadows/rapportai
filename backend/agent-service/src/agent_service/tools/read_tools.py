@@ -16,9 +16,13 @@ from agent_service.tools.schemas import (
     GetCustomerInput,
     GetOrdersInput,
     GetSubscriptionsInput,
+    KbHit,
     Order,
+    SearchKbInput,
     Subscription,
 )
+
+KB_TOP_K = 3  # documents per search_kb call; the model cannot change it
 
 
 class TicketContext(BaseModel):
@@ -52,9 +56,14 @@ class ReadTools:
             return _parse_list(Order, self._get("/api/v1/me/orders"))
         return [_parse_response(Order, self._get(f"/api/v1/me/orders/{parsed.order_id}"))]
 
-    def _get(self, path: str) -> Any:
+    def search_kb(self, args: Mapping[str, Any]) -> list[KbHit]:
+        parsed = _parse_args(SearchKbInput, args)
+        params: dict[str, str | int] = {"q": parsed.query, "k": KB_TOP_K}
+        return _parse_list(KbHit, self._get("/api/v1/kb/search", params))
+
+    def _get(self, path: str, params: Mapping[str, str | int] | None = None) -> Any:
         # The only place a customer ID enters a request: the ticket context.
-        return self._client.get_json(path, self._context.customer_id)
+        return self._client.get_json(path, self._context.customer_id, params)
 
 
 def _parse_args[T: BaseModel](model: type[T], args: Mapping[str, Any]) -> T:

@@ -47,10 +47,14 @@ class SupportCoreClient:
             transport=transport,
         )
 
-    def get_json(self, path: str, customer_id: UUID) -> Any:
+    def get_json(
+        self, path: str, customer_id: UUID, params: Mapping[str, str | int] | None = None
+    ) -> Any:
         """GET a session-scoped path for the given customer; any failure becomes a ToolError."""
         try:
-            response = self._http.get(path, headers={"X-Customer-Id": str(customer_id)})
+            response = self._http.get(
+                path, params=params, headers={"X-Customer-Id": str(customer_id)}
+            )
         except httpx.HTTPError as exc:
             reason = type(exc).__name__
             raise ToolError("backend_error", f"support-core unreachable: {reason}") from exc

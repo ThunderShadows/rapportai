@@ -50,6 +50,7 @@ def main(argv: list[str]) -> int:
                 print(f"llm_call: {c.step:<11} {c.model:<24} {c.outcome:<7} {c.seconds:5.2f} s")
             if result.draft is not None:
                 print("findings:", result.draft.findings)
+                print("cited policies:", ", ".join(result.draft.cited_policies) or "none")
                 for action in result.draft.recommended_actions:
                     print("recommended:", action.model_dump_json(exclude_none=True))
                 print("suggested reply (for a human to send):", result.draft.customer_reply)

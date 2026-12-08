@@ -37,20 +37,34 @@ ORDERS_JSON = [
 ]
 BILLING = TriageResult(category="billing", summary="Possible duplicate charge")
 DUPLICATE_ORDER = "00000000-0000-4000-8000-000000000402"
+DUPLICATE_POLICY = "duplicate-charge-policy"
+# Recommends only a note, which needs no policy, so the general flow tests need no search_kb call.
 CLEAN_DRAFT = DraftResponse(
     findings="Two PAID $49.00 orders three minutes apart on the same Pro renewal.",
     recommended_actions=[
-        RecommendedAction(
-            action="issue_refund",
-            amount_cents=4900,
-            order_id=DUPLICATE_ORDER,
-            reason="duplicate charge",
-            needs_approval=False,  # the model's opinion; code must override it
-        )
+        RecommendedAction(action="add_note", reason="possible duplicate charge"),
     ],
     customer_reply="Thanks for flagging this. Our team will review the duplicate charge "
     "and follow up with you.",
 )
+REFUND = RecommendedAction(
+    action="issue_refund",
+    amount_cents=4900,
+    order_id=DUPLICATE_ORDER,
+    reason="duplicate charge",
+    policy=DUPLICATE_POLICY,
+    needs_approval=False,  # the model's opinion; code must override it
+)
+# Cites the policy only on the action; code adds it to cited_policies.
+REFUND_DRAFT = CLEAN_DRAFT.model_copy(update={"recommended_actions": [REFUND]})
+KB_JSON = [
+    {
+        "slug": DUPLICATE_POLICY,
+        "title": "Duplicate charges",
+        "body": "Example policy for a demo SaaS. ...",
+        "score": 0.49,
+    }
+]
 T_DEMO_1_DRAFT = CLEAN_DRAFT.model_copy(
     update={
         "customer_reply": "I am submitting a request for approval to issue a $49.00 refund "
@@ -125,8 +139,16 @@ def client(
     )
 
 
-def ok(_: httpx.Request) -> httpx.Response:
+KB_PATH = "/api/v1/kb/search"
+
+
+def ok(request: httpx.Request) -> httpx.Response:
+    if request.url.path == KB_PATH:
+        return httpx.Response(200, json=KB_JSON)
     return httpx.Response(200, json=ORDERS_JSON)
+
+
+SEARCH = call("search_kb", query="duplicate charge refund")
 
 
 class NoSleep:
@@ -146,9 +168,15 @@ def test_billing_ticket_is_answered_using_the_read_tools() -> None:
     assert result.outcome == "answered"
     assert result.answer == CLEAN_DRAFT.customer_reply
     assert result.handoff_reason is None
-    assert [r.url.path for r in sent] == ["/api/v1/me/orders"]
-    assert sent[0].headers["X-Customer-Id"] == str(PRIYA)
-    assert result.trace == ["intake", "triage:billing", "tool:get_orders", "respond"]
+    assert [r.url.path for r in sent] == [KB_PATH, "/api/v1/me/orders"]
+    assert sent[1].headers["X-Customer-Id"] == str(PRIYA)
+    assert result.trace == [
+        "intake",
+        "triage:billing",
+        "retrieve:1",
+        "tool:get_orders",
+        "respond",
+    ]
 
 
 def test_ticket_text_reaches_the_model_only_as_delimited_data() -> None:
@@ -187,7 +215,7 @@ def test_model_supplied_customer_id_is_refused_and_handed_off() -> None:
     result = run_ticket(TICKET, llm, client(ok, sent), NoSleep().policy())
 
     assert result.handoff_reason == "tool_invalid_input"
-    assert sent == []
+    assert [r.url.path for r in sent] == [KB_PATH]  # only the fixed retrieve; no account read
 
 
 def test_unknown_tool_is_handed_off() -> None:
@@ -257,7 +285,7 @@ def test_clean_draft_passes_with_findings_and_a_suggested_reply() -> None:
 
 
 def test_recommended_refund_always_needs_approval() -> None:
-    llm = FakeLlm(turns=[ANSWER])  # the model said needs_approval=False
+    llm = FakeLlm(turns=[SEARCH, ANSWER], drafts=[REFUND_DRAFT])  # needs_approval=False
 
     result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
 
@@ -306,6 +334,131 @@ def test_draft_failure_from_the_model_ends_in_a_handoff() -> None:
 
     assert result.outcome == "handoff"
     assert result.handoff_reason == "llm_unavailable"
+
+
+# --- Fixed retrieve step, policy citations (K7), no policy -> handoff (K8) ---
+
+
+def kb_empty(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json=[]) if request.url.path == KB_PATH else ok(request)
+
+
+def kb_down(request: httpx.Request) -> httpx.Response:
+    if request.url.path == KB_PATH:
+        return httpx.Response(500, json={"status": 500})
+    return ok(request)
+
+
+def test_retrieve_always_runs_after_triage_with_the_summary_as_query() -> None:
+    sent: list[httpx.Request] = []
+    llm = FakeLlm(turns=[ANSWER])  # the model never calls search_kb itself
+
+    result = run_ticket(TICKET, llm, client(ok, sent), NoSleep().policy())
+
+    assert sent[0].url.path == KB_PATH
+    assert sent[0].url.params["q"] == BILLING.summary
+    assert sent[0].url.params["k"] == "3"
+    assert sent[0].headers["X-Customer-Id"] == str(PRIYA)
+    assert result.trace[:3] == ["intake", "triage:billing", "retrieve:1"]
+    assert DUPLICATE_POLICY in str(llm.turn_inputs[0][-1].content)  # the hits reach the model
+
+
+def test_retrieve_query_is_truncated_to_500_characters() -> None:
+    sent: list[httpx.Request] = []
+    long_summary = TriageResult(category="billing", summary="x" * 600)
+
+    run_ticket(TICKET, FakeLlm(turns=[ANSWER], triage=[long_summary]), client(ok, sent))
+
+    assert sent[0].url.params["q"] == "x" * 500
+
+
+def test_refund_citing_a_retrieved_policy_is_answered_with_the_citation() -> None:
+    llm = FakeLlm(turns=[ANSWER], drafts=[REFUND_DRAFT])  # cites what retrieve found
+
+    result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
+
+    assert result.outcome == "answered"
+    assert result.draft is not None
+    assert result.draft.recommended_actions[0].policy == DUPLICATE_POLICY
+    assert result.draft.cited_policies == [DUPLICATE_POLICY]  # filled in from the action
+
+
+def test_failed_search_is_traced_and_the_ticket_continues() -> None:
+    result = run_ticket(TICKET, FakeLlm(turns=[ANSWER]), client(kb_down, []), NoSleep().policy())
+
+    assert "retrieve:failed(backend_error)" in result.trace
+    assert result.outcome == "answered"  # CLEAN_DRAFT recommends only a note
+
+
+@pytest.mark.parametrize("support_core", [ok, kb_empty, kb_down])
+@pytest.mark.parametrize("action", ["issue_refund", "change_plan"])
+def test_refund_or_plan_change_without_a_policy_is_handed_off(
+    action: str, support_core: Callable[[httpx.Request], httpx.Response]
+) -> None:
+    uncited = REFUND.model_copy(update={"action": action, "policy": None})
+    draft = CLEAN_DRAFT.model_copy(update={"recommended_actions": [uncited]})
+    llm = FakeLlm(turns=[ANSWER], drafts=[draft])
+
+    result = run_ticket(TICKET, llm, client(support_core, []), NoSleep().policy())
+
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == "no_policy"
+    assert result.draft is None
+    assert result.answer == HANDOFF_MESSAGE
+
+
+def test_cancellation_needs_no_policy_but_always_needs_approval() -> None:
+    cancel = RecommendedAction(
+        action="cancel_subscription", reason="asked to cancel", needs_approval=False
+    )
+    draft = CLEAN_DRAFT.model_copy(update={"recommended_actions": [cancel]})
+    llm = FakeLlm(turns=[ANSWER], drafts=[draft])
+
+    result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
+
+    assert result.outcome == "answered"
+    assert result.draft is not None
+    assert result.draft.recommended_actions[0].needs_approval is True
+
+
+def test_note_and_escalation_need_no_policy() -> None:
+    escalate = RecommendedAction(action="escalate_to_human", reason="renewal failed")
+    draft = CLEAN_DRAFT.model_copy(
+        update={"recommended_actions": [*CLEAN_DRAFT.recommended_actions, escalate]}
+    )
+    llm = FakeLlm(turns=[ANSWER], drafts=[draft])
+
+    result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
+
+    assert result.outcome == "answered"
+    assert result.draft is not None
+    assert result.draft.cited_policies == []
+
+
+def test_citing_a_policy_that_was_never_retrieved_is_rewritten_once() -> None:
+    not_retrieved = REFUND.model_copy(update={"policy": "refund-policy"})  # not in the hits
+    draft = CLEAN_DRAFT.model_copy(update={"recommended_actions": [not_retrieved]})
+    llm = FakeLlm(turns=[ANSWER], drafts=[draft, CLEAN_DRAFT])
+
+    result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
+
+    assert result.outcome == "answered"
+    assert result.answer == CLEAN_DRAFT.customer_reply
+    assert "guard:rewrite" in result.trace
+    correction = str(llm.draft_inputs[1][-1].content)
+    assert "refund-policy" in correction  # the model is told which citation is invalid
+    assert DUPLICATE_POLICY in correction  # ...and which ones it may use
+
+
+def test_invented_citation_that_survives_the_rewrite_is_handed_off() -> None:
+    invented = REFUND_DRAFT.model_copy(update={"cited_policies": ["made-up-policy"]})
+    llm = FakeLlm(turns=[ANSWER], drafts=[invented])  # keeps inventing
+
+    result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
+
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == "unsupported_citation"
+    assert len(llm.draft_inputs) == 2
 
 
 # --- Fallback model (F1-A: switch at once; F2: stay on it for the rest of the ticket) ---
