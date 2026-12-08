@@ -27,12 +27,3 @@ services/evals/results/
 .vscode/
 *.iml
 .DS_Store
-
-# Test automation output
-automation/playwright/playwright-report/
-automation/playwright/test-results/
-automation/playwright/reports/
-automation/playwright/blob-report/
-automation/postman/reports/
-automation/api-python/reports/
-automation/k6/reports/
