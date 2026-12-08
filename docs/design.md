@@ -72,6 +72,20 @@ Policy limits and evidence requirements: to be defined (pending decision).
    same transaction as the side effect.
    - Same key, same request hash → the stored response is replayed; no new side effect.
    - Same key, different request hash → `409 Conflict`; the agent escalates.
+   - The key is scoped to the session customer: the primary key is
+     `(customer_id, ticket_id, action, target_id)`. support-core builds it from the validated
+     request; the client does not send it.
+   - The key row is inserted before the side effect, so a concurrent duplicate waits on the
+     primary key and then replays. If the write fails (validation, a target that is not the
+     customer's), the whole transaction rolls back, key row included.
+   - The request hash is SHA-256 of a canonical JSON form of the validated request: keys sorted,
+     no floating-point values (money is integer cents), text not trimmed or normalised.
+   - Keys never expire: the key names a business action, so expiring it would let the same write
+     run again.
+   - Follow-up: when a ticket can have several customer messages, the `add_note` target becomes
+     the id of the message being answered instead of the ticket.
+   - Follow-up: when a side effect calls an external payment provider outside the database
+     transaction, add an `IN_PROGRESS` status to `idempotency_keys` at that point.
 2. **Tenant boundary.** The tenant/customer ID comes from the ticket/session context and is
    injected by the tool layer. The model never chooses it. A cross-tenant read returns `403`.
 3. **Fail closed.** Unknown tool result, missing policy, low confidence, scope mismatch, backend
