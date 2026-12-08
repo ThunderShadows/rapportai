@@ -52,6 +52,19 @@ Extensions needing superuser (pgvector) are created by the DB init script; migra
 
 Policy limits and evidence requirements: to be defined (pending decision).
 
+### `search_kb` v1 (Phase A)
+
+- Endpoint: `GET /api/v1/kb/search?q=&k=` returns the top `k` documents (`slug`, `title`, `body`,
+  `score`). `k` defaults to 3 and must be 1–5; a blank `q` or a bad `k` returns `422`.
+- Documents live in `kb_documents`, loaded by Flyway (`V4`); changing a policy means a new
+  migration. Each document is indexed whole in a generated `tsvector` column with a GIN index.
+- Matching: English stemming, and a document matches if it contains **any** query word. Results
+  are ordered by `ts_rank`, with title words weighted above body words, then by slug.
+- The three loaded documents (refunds, plan changes, duplicate charges) are example policies for
+  a demo SaaS. In Phase A every refund and every upgrade needs a human support agent's approval.
+- Follow-up: service-key-only auth for `/api/v1/kb/**`. KB documents are not customer data, but
+  the session filter still requires `X-Customer-Id` on all of `/api/**`; the search ignores it.
+
 ## 5. Invariants
 
 1. **Idempotency.** Every write carries the key `ticket_id + action + target_id`. The key, a hash
