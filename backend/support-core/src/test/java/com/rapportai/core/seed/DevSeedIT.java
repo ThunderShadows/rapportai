@@ -79,4 +79,18 @@ class DevSeedIT extends PostgresContainerSupport {
 				"select count(*) from customer where id::text like '00000000-0000-4000-8000-%'", Integer.class);
 		assertThat(seededCustomers).isEqualTo(5);
 	}
+
+	@Test
+	void seedRegistersTheDemoTicketsForTheirCustomers() throws Exception {
+		var sql = new ClassPathResource(SEED).getContentAsString(StandardCharsets.UTF_8);
+		jdbc.execute(sql);
+		jdbc.execute(sql);
+
+		var tickets = jdbc.queryForList("""
+				select t.id || ' ' || c.email from ticket t join customer c on c.id = t.customer_id
+				where t.id like 'T-DEMO-%' order by t.id
+				""", String.class);
+		assertThat(tickets).containsExactly("T-DEMO-1 priya.shah@example.com", "T-DEMO-2 arjun.mehta@example.com",
+				"T-DEMO-3 lena.fischer@example.com");
+	}
 }

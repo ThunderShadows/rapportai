@@ -57,3 +57,10 @@ INSERT INTO customer_order (id, customer_id, subscription_id, amount_cents, curr
     ('00000000-0000-4000-8000-000000000408', '00000000-0000-4000-8000-000000000105',
      '00000000-0000-4000-8000-000000000305', 4900, 'USD', 'PAID',   now() - interval '60 days')
 ON CONFLICT DO NOTHING;
+
+-- The demo tickets (agent-service/demo/tickets.json), bound to their customers.
+INSERT INTO ticket (id, customer_id) VALUES
+    ('T-DEMO-1', '00000000-0000-4000-8000-000000000101'),
+    ('T-DEMO-2', '00000000-0000-4000-8000-000000000102'),
+    ('T-DEMO-3', '00000000-0000-4000-8000-000000000103')
+ON CONFLICT DO NOTHING;

@@ -65,6 +65,26 @@ Policy limits and evidence requirements: to be defined (pending decision).
 - Follow-up: service-key-only auth for `/api/v1/kb/**`. KB documents are not customer data, but
   the session filter still requires `X-Customer-Id` on all of `/api/**`; the search ignores it.
 
+### `add_note` v1
+
+- Endpoint: `POST /api/v1/me/notes` with `{"ticketId", "body"}`. The customer is the session
+  customer (`X-Customer-Id`), never a body field. `ticketId` is 1–128 characters and `body` is
+  1–4000 characters; neither is blank, and the text is stored exactly as sent (not trimmed).
+- Tickets live in `ticket` (`V6`), each bound to one customer. A note is accepted only for a ticket
+  that exists and belongs to the session customer; a missing or foreign ticket returns `404`, so a
+  caller cannot tell which ticket ids exist. The check runs before the idempotency key is written.
+- One note per ticket: the idempotency key is `ticket_id + add_note + ticket_id`.
+- Responses:
+  - `201` with `{"noteId", "ticketId", "createdAt"}` on the first request.
+  - `201` with the same body and `Idempotent-Replayed: true` on a replay. A replay returns the
+    original `createdAt`, not the time of the replay.
+  - `409` (problem+json) for a different note on the same ticket; nothing is written.
+  - `404` for a missing or foreign ticket, `422` for an invalid body, `400` for malformed JSON.
+- Follow-up: register tickets at intake. There is no endpoint to create tickets yet; they are
+  loaded by the dev seed (the demo tickets) and by tests.
+- Follow-up (separate change): reads return `403` for another customer's order or subscription,
+  which reveals that the id exists. Move them to `404` to match notes.
+
 ## 5. Invariants
 
 1. **Idempotency.** Every write carries the key `ticket_id + action + target_id`. The key, a hash
@@ -100,7 +120,8 @@ Errors are returned as `application/problem+json` (RFC 9457).
 
 | Status | Meaning |
 |--------|---------|
-| `403` | Cross-tenant access |
+| `403` | Cross-tenant access (reads; see the `add_note` follow-up) |
+| `404` | Unknown resource; for writes, also a ticket that belongs to another customer |
 | `409` | Idempotency key reused with a different request |
 | `422` | Validation failure |
 
