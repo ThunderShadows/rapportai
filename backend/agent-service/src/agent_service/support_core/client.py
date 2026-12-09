@@ -19,6 +19,21 @@ _STATUS_KINDS: dict[int, ToolErrorKind] = {
     403: "forbidden",
     404: "not_found",
 }
+# Writes also map the idempotency conflict and validation errors. Reads keep the mapping above.
+_WRITE_STATUS_KINDS: dict[int, ToolErrorKind] = {
+    **_STATUS_KINDS,
+    409: "conflict",
+    422: "invalid_input",
+}
+REPLAYED_HEADER = "Idempotent-Replayed"
+
+
+@dataclass(frozen=True)
+class PostResult:
+    """A successful write: the JSON body, and whether support-core replayed a stored response."""
+
+    body: Any
+    replayed: bool
 
 
 @dataclass(frozen=True)
@@ -66,6 +81,24 @@ class SupportCoreClient:
             return response.json()
         except ValueError as exc:
             raise ToolError("backend_error", "support-core returned a non-JSON body") from exc
+
+    def post_json(self, path: str, customer_id: UUID, body: Mapping[str, Any]) -> PostResult:
+        """POST a session-scoped write for the given customer; any failure becomes a ToolError."""
+        try:
+            response = self._http.post(
+                path, json=dict(body), headers={"X-Customer-Id": str(customer_id)}
+            )
+        except httpx.HTTPError as exc:
+            reason = type(exc).__name__
+            raise ToolError("backend_error", f"support-core unreachable: {reason}") from exc
+        if response.status_code not in (200, 201):
+            kind = _WRITE_STATUS_KINDS.get(response.status_code, "backend_error")
+            raise ToolError(kind, f"support-core returned {response.status_code}")
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise ToolError("backend_error", "support-core returned a non-JSON body") from exc
+        return PostResult(body=data, replayed=response.headers.get(REPLAYED_HEADER) == "true")
 
     def close(self) -> None:
         self._http.close()

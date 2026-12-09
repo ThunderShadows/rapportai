@@ -2,7 +2,8 @@
 -> respond, or a polite handoff.
 
 Fail closed: any LLM failure, tool error, unknown tool or the step cap ends in a handoff to a
-human with a recorded reason. The agent never guesses an answer and never writes.
+human with a recorded reason. The agent never guesses an answer. Its only write is recording its
+own handoff in support-core's queue (escalate_to_human), done by code, never by the model.
 """
 
 from __future__ import annotations
@@ -35,12 +36,15 @@ from agent_service.tools import (
     ReadTools,
     SearchKbInput,
     TicketContext,
+    WriteTools,
 )
+
+TRIAGE_MISSING_SUMMARY = "Triage did not complete."
 
 MAX_INVESTIGATE_STEPS = 6
 KB_QUERY_MAX_CHARS = 500  # SearchKbInput's limit; the triage summary is cut to fit
 
-# No handoff queue exists yet, so this must not claim the ticket was passed to anyone.
+# Recording the handoff can fail, so this must not claim the ticket was passed to anyone.
 HANDOFF_MESSAGE = (
     "Thanks for your patience. We've flagged your ticket for our support team to review."
 )
@@ -134,6 +138,7 @@ class AgentResult(BaseModel):
     trace: list[str]
     draft: DraftResponse | None = None  # set only when outcome == "answered"
     llm_calls: list[LlmCall] = Field(default_factory=list)  # every model call, in order
+    handoff_id: UUID | None = None  # set when the handoff was recorded in support-core
 
 
 class AgentState(TypedDict, total=False):
@@ -146,6 +151,7 @@ class AgentState(TypedDict, total=False):
     answer: str
     handoff_reason: str
     policies: list[str]  # slugs search_kb returned in this ticket; the only citable ones
+    handoff_id: UUID  # set when the handoff node recorded the handoff in support-core
 
 
 def _citations(draft: DraftResponse) -> set[str]:
@@ -176,6 +182,22 @@ def _to_json(result: Any) -> str:
     return json.dumps(result.model_dump(mode="json"))
 
 
+def _record_handoff(
+    writes: WriteTools, reason: str, summary: str | None
+) -> tuple[str, UUID | None]:
+    """Record the handoff in support-core. Returns the trace entry and the handoff id, if any.
+
+    Never raises: a failed recording is traced, and the ticket is handed off all the same.
+    """
+    text = summary if summary and summary.strip() else TRIAGE_MISSING_SUMMARY
+    try:
+        recorded = writes.escalate_to_human(reason, text)
+    except ToolError as exc:
+        return f"escalate:failed({exc.kind})", None
+    entry = "escalate:replayed" if recorded.replayed else "escalate:recorded"
+    return entry, recorded.handoff.handoff_id
+
+
 def run_ticket(
     ticket: Ticket,
     llm: LlmPort,
@@ -191,9 +213,9 @@ def run_ticket(
         llm, policy, primary_name=llm_name, fallback=fallback, fallback_name=fallback_name
     )
     # The customer comes from the ticket here, once, before the model sees anything.
-    tools = ReadTools(
-        client, TicketContext(ticket_id=ticket.ticket_id, customer_id=ticket.customer_id)
-    )
+    context = TicketContext(ticket_id=ticket.ticket_id, customer_id=ticket.customer_id)
+    tools = ReadTools(client, context)
+    writes = WriteTools(client, context)  # only the handoff node uses it; not a model tool
     handlers: dict[str, Callable[[Mapping[str, Any]], Any]] = {
         "get_customer": tools.get_customer,
         "get_subscriptions": tools.get_subscriptions,
@@ -212,7 +234,7 @@ def run_ticket(
             return {"trace": [*state["trace"], *router.take_events()], "handoff_reason": exc.reason}
         trace = [*state["trace"], *router.take_events(), f"triage:{result.category}"]
         if result.category != "billing":
-            return {"trace": trace, "handoff_reason": "out_of_scope"}
+            return {"trace": trace, "handoff_reason": "out_of_scope", "summary": result.summary}
         messages: list[BaseMessage] = [
             SystemMessage(INVESTIGATE_INSTRUCTIONS),
             HumanMessage(f"Triage summary: {result.summary}\n\n{_ticket_block(ticket.text)}"),
@@ -328,8 +350,15 @@ def run_ticket(
         return {"trace": trace, "draft": draft, "answer": draft.customer_reply}
 
     def handoff(state: AgentState) -> AgentState:
-        reason = state.get("handoff_reason", "unknown")
-        return {"trace": [*state.get("trace", []), f"handoff:{reason}"], "answer": HANDOFF_MESSAGE}
+        reason = state.get("handoff_reason") or "unknown"  # "unknown" is refused by the tool
+        entry, handoff_id = _record_handoff(writes, reason, state.get("summary"))
+        update: AgentState = {
+            "trace": [*state.get("trace", []), f"handoff:{reason}", entry],
+            "answer": HANDOFF_MESSAGE,
+        }
+        if handoff_id is not None:
+            update["handoff_id"] = handoff_id
+        return update
 
     def after_triage(state: AgentState) -> str:
         return "handoff" if state.get("handoff_reason") else "retrieve"
@@ -370,4 +399,5 @@ def run_ticket(
         trace=final.get("trace", []),
         draft=None if reason else final.get("draft"),
         llm_calls=router.calls,
+        handoff_id=final.get("handoff_id"),
     )

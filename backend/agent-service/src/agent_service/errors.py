@@ -2,7 +2,9 @@
 
 from typing import Literal
 
-ToolErrorKind = Literal["invalid_input", "unauthorized", "forbidden", "not_found", "backend_error"]
+ToolErrorKind = Literal[
+    "invalid_input", "unauthorized", "forbidden", "not_found", "conflict", "backend_error"
+]
 
 
 class ToolError(Exception):
