@@ -1,5 +1,6 @@
 """Agent v1 graph, offline: a fake model and a fake support-core."""
 
+import json
 from collections.abc import Callable, Sequence
 from uuid import UUID
 
@@ -8,7 +9,15 @@ import pytest
 from langchain_core.messages import BaseMessage
 
 from agent_service.agent.claims import find_unsupported_claims
-from agent_service.agent.graph import HANDOFF_MESSAGE, MAX_INVESTIGATE_STEPS, Ticket, run_ticket
+from agent_service.agent.graph import (
+    HANDOFF_MESSAGE,
+    MAX_INVESTIGATE_STEPS,
+    TOOL_SPECS,
+    TRIAGE_MISSING_SUMMARY,
+    Ticket,
+    _record_handoff,
+    run_ticket,
+)
 from agent_service.agent.llm import (
     DraftResponse,
     ModelTurn,
@@ -18,6 +27,7 @@ from agent_service.agent.llm import (
     TriageResult,
 )
 from agent_service.support_core import SupportCoreClient, SupportCoreSettings
+from agent_service.tools import TicketContext, WriteTools
 
 PRIYA = UUID("00000000-0000-4000-8000-000000000101")
 TICKET = Ticket(
@@ -140,9 +150,25 @@ def client(
 
 
 KB_PATH = "/api/v1/kb/search"
+HANDOFFS_PATH = "/api/v1/me/handoffs"
+HANDOFF_ID = UUID("00000000-0000-4000-8000-000000000901")
+
+
+def handoff_recorded(request: httpx.Request, replayed: bool = False) -> httpx.Response:
+    reason = json.loads(request.content)["reason"]
+    body = {
+        "handoffId": str(HANDOFF_ID),
+        "ticketId": TICKET.ticket_id,
+        "reason": reason,
+        "createdAt": "2026-12-09T10:00:00Z",
+    }
+    headers = {"Idempotent-Replayed": "true"} if replayed else {}
+    return httpx.Response(201, json=body, headers=headers)
 
 
 def ok(request: httpx.Request) -> httpx.Response:
+    if request.method == "POST" and request.url.path == HANDOFFS_PATH:
+        return handoff_recorded(request)
     if request.url.path == KB_PATH:
         return httpx.Response(200, json=KB_JSON)
     return httpx.Response(200, json=ORDERS_JSON)
@@ -215,7 +241,11 @@ def test_model_supplied_customer_id_is_refused_and_handed_off() -> None:
     result = run_ticket(TICKET, llm, client(ok, sent), NoSleep().policy())
 
     assert result.handoff_reason == "tool_invalid_input"
-    assert [r.url.path for r in sent] == [KB_PATH]  # only the fixed retrieve; no account read
+    reads = [r.url.path for r in sent if r.method == "GET"]
+    assert reads == [KB_PATH]  # only the fixed retrieve; no account read
+    posts = [r for r in sent if r.method == "POST"]
+    assert [r.url.path for r in posts] == [HANDOFFS_PATH]  # the handoff is recorded...
+    assert posts[0].headers["X-Customer-Id"] == str(PRIYA)  # ...for the ticket's customer
 
 
 def test_unknown_tool_is_handed_off() -> None:
@@ -553,3 +583,126 @@ def test_client_errors_and_500_never_switch(code: int) -> None:
     assert result.handoff_reason == "llm_error"
     assert fallback.triage_prompts == []
     assert not any(step.startswith("llm:fallback") for step in result.trace)
+
+
+# --- escalate_to_human: every handoff is recorded in support-core's queue ---
+
+
+def orders_not_found(request: httpx.Request) -> httpx.Response:
+    if request.url.path == "/api/v1/me/orders":
+        return httpx.Response(404, json={"status": 404})
+    return ok(request)
+
+
+def uncited_refund_llm() -> FakeLlm:
+    uncited = REFUND.model_copy(update={"policy": None})
+    draft = CLEAN_DRAFT.model_copy(update={"recommended_actions": [uncited]})
+    return FakeLlm(turns=[ANSWER], drafts=[draft])
+
+
+HANDOFF_PATHS: dict[
+    str, tuple[Callable[[], FakeLlm], Callable[[httpx.Request], httpx.Response]]
+] = {
+    "out_of_scope": (
+        lambda: FakeLlm(triage=[TriageResult(category="product", summary="Feature question")]),
+        ok,
+    ),
+    "tool_not_found": (lambda: FakeLlm(turns=[call("get_orders"), ANSWER]), orders_not_found),
+    "step_limit": (lambda: FakeLlm(turns=[call("get_orders")]), ok),
+    "no_policy": (uncited_refund_llm, ok),
+    "llm_unavailable": (lambda: FakeLlm(triage=[ProviderError(503)]), ok),
+}
+
+
+@pytest.mark.parametrize("reason", sorted(HANDOFF_PATHS))
+def test_every_handoff_path_records_exactly_one_handoff(reason: str) -> None:
+    make_llm, handler = HANDOFF_PATHS[reason]
+    sent: list[httpx.Request] = []
+
+    result = run_ticket(TICKET, make_llm(), client(handler, sent), NoSleep().policy())
+
+    posts = [r for r in sent if r.method == "POST"]
+    assert [r.url.path for r in posts] == [HANDOFFS_PATH]
+    body = json.loads(posts[0].content)
+    assert body["reason"] == reason
+    assert body["ticketId"] == TICKET.ticket_id
+    assert posts[0].headers["X-Customer-Id"] == str(PRIYA)
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == reason
+    assert result.answer == HANDOFF_MESSAGE
+    assert result.trace[-2:] == [f"handoff:{reason}", "escalate:recorded"]
+    assert result.handoff_id == HANDOFF_ID
+
+
+def test_handoff_summary_is_the_triage_summary_or_a_fixed_note() -> None:
+    sent: list[httpx.Request] = []
+    out_of_scope = FakeLlm(triage=[TriageResult(category="product", summary="Feature question")])
+    run_ticket(TICKET, out_of_scope, client(ok, sent), NoSleep().policy())
+    triage_down: list[httpx.Request] = []
+    run_ticket(
+        TICKET, FakeLlm(triage=[ProviderError(503)]), client(ok, triage_down), NoSleep().policy()
+    )
+
+    assert json.loads(sent[-1].content)["summary"] == "Feature question"
+    assert json.loads(triage_down[-1].content)["summary"] == TRIAGE_MISSING_SUMMARY
+
+
+def test_replayed_handoff_is_traced_as_replayed() -> None:
+    def replaying(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return handoff_recorded(request, replayed=True)
+        return ok(request)
+
+    llm = FakeLlm(triage=[TriageResult(category="product", summary="Feature question")])
+    result = run_ticket(TICKET, llm, client(replaying, []), NoSleep().policy())
+
+    assert result.trace[-1] == "escalate:replayed"
+    assert result.handoff_id == HANDOFF_ID
+
+
+@pytest.mark.parametrize(
+    ("status", "kind"), [(500, "backend_error"), (409, "conflict"), (404, "not_found")]
+)
+def test_failed_recording_still_hands_off(status: int, kind: str) -> None:
+    def refusing(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(status, json={"status": status})
+        return ok(request)
+
+    llm = FakeLlm(triage=[TriageResult(category="product", summary="Feature question")])
+    result = run_ticket(TICKET, llm, client(refusing, []), NoSleep().policy())
+
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == "out_of_scope"
+    assert result.answer == HANDOFF_MESSAGE
+    assert result.trace[-2:] == ["handoff:out_of_scope", f"escalate:failed({kind})"]
+    assert result.handoff_id is None
+
+
+def test_unknown_reason_is_refused_before_the_request_and_still_hands_off() -> None:
+    sent: list[httpx.Request] = []
+    writes = WriteTools(
+        client(ok, sent), TicketContext(ticket_id=TICKET.ticket_id, customer_id=PRIYA)
+    )
+
+    entry, handoff_id = _record_handoff(writes, "unknown", "A summary.")
+
+    assert entry == "escalate:failed(invalid_input)"
+    assert handoff_id is None
+    assert sent == []
+
+
+def test_answered_ticket_records_no_handoff() -> None:
+    sent: list[httpx.Request] = []
+
+    result = run_ticket(TICKET, FakeLlm(turns=[ANSWER]), client(ok, sent), NoSleep().policy())
+
+    assert result.outcome == "answered"
+    assert [r for r in sent if r.method == "POST"] == []
+    assert result.handoff_id is None
+
+
+def test_the_model_is_never_offered_the_escalate_tool() -> None:
+    names = {spec["function"]["name"] for spec in TOOL_SPECS}
+
+    assert "escalate_to_human" not in names

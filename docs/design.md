@@ -104,6 +104,11 @@ Policy limits and evidence requirements: to be defined (pending decision).
 - Responses: `201` with `{"handoffId", "ticketId", "reason", "createdAt"}`; the same `201` and
   body with `Idempotent-Replayed: true` on a replay (original `createdAt`); `409` for a different
   reason on the same ticket; `404` for a missing or foreign ticket; `422` for invalid input.
+- Agent side: the graph's handoff node calls `escalate_to_human` itself, with the handoff reason
+  and the triage summary (or "Triage did not complete."). The tool is never offered to the model.
+  Recording failures (including a reason the tool refuses before sending) do not change the
+  outcome: the ticket is still handed off and the trace shows `escalate:failed(<kind>)`. A `409`
+  maps to the tool error kind `conflict`.
 - Follow-up: no `status` column yet. Add `OPEN` / `CLAIMED` / `RESOLVED` when the console works
   the queue.
 - Follow-up: re-escalating a ticket after a human resolves it needs a different target (for

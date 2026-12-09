@@ -55,6 +55,7 @@ def main(argv: list[str]) -> int:
                     print("recommended:", action.model_dump_json(exclude_none=True))
                 print("suggested reply (for a human to send):", result.draft.customer_reply)
             else:
+                print("handoff id:", result.handoff_id or "not recorded")
                 print("customer message:", result.answer)
     finally:
         client.close()

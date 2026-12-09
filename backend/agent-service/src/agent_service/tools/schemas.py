@@ -1,6 +1,7 @@
 """Tool inputs (what the model may fill) and outputs (what support-core returns)."""
 
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -45,6 +46,36 @@ class SearchKbInput(ToolInput):
     )
 
 
+# Every reason the agent hands a ticket off with. Must match support-core's list (the CHECK in
+# V7__handoff.sql and HandoffReasons.java); a new reason needs a migration there too.
+HandoffReason = Literal[
+    "out_of_scope",
+    "unknown_tool",
+    "empty_answer",
+    "step_limit",
+    "llm_unavailable",
+    "llm_error",
+    "unsupported_claim",
+    "unsupported_citation",
+    "no_policy",
+    "tool_invalid_input",
+    "tool_unauthorized",
+    "tool_forbidden",
+    "tool_not_found",
+    "tool_backend_error",
+    "tool_conflict",
+]
+
+HANDOFF_SUMMARY_MAX_CHARS = 1000  # code points, the unit support-core counts
+
+
+class EscalateInput(ToolInput):
+    """Filled by the graph's code, never by the model. Sent to support-core as camelCase."""
+
+    reason: HandoffReason
+    summary: str = Field(min_length=1, max_length=HANDOFF_SUMMARY_MAX_CHARS, pattern=r"\S")
+
+
 # --- Outputs: parsed from support-core's JSON (camelCase on the wire). ---
 
 
@@ -86,3 +117,12 @@ class KbHit(ApiModel):
     title: str
     body: str
     score: float
+
+
+class Handoff(ApiModel):
+    """A recorded handoff in support-core's queue."""
+
+    handoff_id: UUID
+    ticket_id: str
+    reason: str
+    created_at: datetime
