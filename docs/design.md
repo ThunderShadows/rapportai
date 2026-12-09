@@ -85,6 +85,32 @@ Policy limits and evidence requirements: to be defined (pending decision).
 - Follow-up (separate change): reads return `403` for another customer's order or subscription,
   which reveals that the id exists. Move them to `404` to match notes.
 
+### `escalate_to_human` v1 (handoff queue)
+
+- Endpoint: `POST /api/v1/me/handoffs` with `{"ticketId", "reason", "summary"}`. Always allowed;
+  no approval. The customer is the session customer, never a body field.
+- Handoffs live in `handoff` (`V7`). A composite foreign key `(ticket_id, customer_id)` →
+  `ticket (id, customer_id)` makes the database refuse a handoff on another customer's ticket.
+- `reason` must be one of the agent's handoff reasons (`out_of_scope`, `unknown_tool`,
+  `empty_answer`, `step_limit`, `llm_unavailable`, `llm_error`, `unsupported_claim`,
+  `unsupported_citation`, `no_policy`, `tool_invalid_input`, `tool_unauthorized`,
+  `tool_forbidden`, `tool_not_found`, `tool_backend_error`, `tool_conflict`). The list is checked in
+  Java and by a `CHECK` constraint; a new reason needs a migration.
+- `summary` is 1–1000 characters, counted in Unicode code points (the unit agent-service cuts
+  by), not UTF-16 units; stored exactly as sent.
+- One handoff per ticket: the key is `ticket_id + escalate_to_human + ticket_id`. The request hash
+  covers only `ticketId` and `reason`; the model-written summary changes every run, so a re-run
+  with the same reason replays and the first summary is kept.
+- Responses: `201` with `{"handoffId", "ticketId", "reason", "createdAt"}`; the same `201` and
+  body with `Idempotent-Replayed: true` on a replay (original `createdAt`); `409` for a different
+  reason on the same ticket; `404` for a missing or foreign ticket; `422` for invalid input.
+- Follow-up: no `status` column yet. Add `OPEN` / `CLAIMED` / `RESOLVED` when the console works
+  the queue.
+- Follow-up: re-escalating a ticket after a human resolves it needs a different target (for
+  example a handoff sequence number), because the key allows one handoff per ticket.
+- Follow-up: a re-run that hands off for a different reason (for example `llm_unavailable` first,
+  `no_policy` later) gets `409`, and the queue keeps the first reason. Accepted for now.
+
 ## 5. Invariants
 
 1. **Idempotency.** Every write carries the key `ticket_id + action + target_id`. The key, a hash
