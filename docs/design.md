@@ -50,7 +50,7 @@ Extensions needing superuser (pgvector) are created by the DB init script; migra
 | write | `add_note` | Automatic |
 | write | `escalate_to_human` | Automatic; always allowed |
 
-Policy limits and evidence requirements: to be defined (pending decision).
+Policy limits and evidence requirements: see "Decide rules for refunds and plan changes" below.
 
 ### `search_kb` v1 (Phase A)
 
@@ -115,6 +115,32 @@ Policy limits and evidence requirements: to be defined (pending decision).
   example a handoff sequence number), because the key allows one handoff per ticket.
 - Follow-up: a re-run that hands off for a different reason (for example `llm_unavailable` first,
   `no_policy` later) gets `409`, and the queue keeps the first reason. Accepted for now.
+
+### Decide rules for refunds and plan changes (agent side)
+
+Before any money or plan write, the agent's `decide` node checks each recommended
+`issue_refund` and `change_plan` in code (`agent/policy_rules.py`). The model proposes; code
+decides. `decide` re-reads the order or subscription by id through the read tools and never uses
+amounts or dates the model wrote. Outcomes: approval needed, or a handoff with a specific reason.
+There is no automatic decline; telling a customer "no" is left to a person in Phase A.
+
+- `issue_refund` citing `refund-policy`: the order is `PAID`, the charge is at most 14 days old,
+  and `0 < amount_cents <= order amount` (integer cents). Otherwise `refund_out_of_window` or
+  `refund_exceeds_charge`.
+- `issue_refund` citing `duplicate-charge-policy`: the refunded order is a later `PAID` charge on
+  the same subscription, for the same amount, at most 24 hours after an earlier `PAID` charge. No
+  14-day window applies. Otherwise `not_a_duplicate`.
+- `issue_refund` citing any other policy: handed off as `no_policy`.
+- `change_plan`: needs approval. Changing to the current plan or on a `CANCELED` subscription is
+  `plan_not_allowed`. Automatic downgrades come with the `change_plan` endpoint, where
+  support-core decides the direction from its own plan prices.
+- An unknown `plan_code` is not checked by the agent (it cannot read the plan list). support-core
+  rejects it when the `change_plan` endpoint is built, and the agent hands off as
+  `plan_not_allowed`.
+- The 14-day and 24-hour numbers are copies of the seeded policy text; a test fails if they
+  differ from it.
+- support-core re-checks the money rules when the write endpoints are built; these agent rules
+  route the ticket, they are not the only guard.
 
 ## 5. Invariants
 

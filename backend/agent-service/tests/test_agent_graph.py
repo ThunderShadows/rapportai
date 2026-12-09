@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from uuid import UUID
 
 import httpx
@@ -36,6 +37,14 @@ TICKET = Ticket(
     text="I was charged twice for my Pro plan this month. Please fix it.",
 )
 ORDERS_JSON = [
+    {  # T-DEMO-1's first charge; the second, three minutes later, is the duplicate
+        "id": "00000000-0000-4000-8000-000000000401",
+        "subscriptionId": "00000000-0000-4000-8000-000000000301",
+        "amountCents": 4900,
+        "currency": "USD",
+        "status": "PAID",
+        "createdAt": "2026-11-29T10:00:00Z",
+    },
     {
         "id": "00000000-0000-4000-8000-000000000402",
         "subscriptionId": "00000000-0000-4000-8000-000000000301",
@@ -43,7 +52,7 @@ ORDERS_JSON = [
         "currency": "USD",
         "status": "PAID",
         "createdAt": "2026-11-29T10:03:00Z",
-    }
+    },
 ]
 BILLING = TriageResult(category="billing", summary="Possible duplicate charge")
 DUPLICATE_ORDER = "00000000-0000-4000-8000-000000000402"
@@ -706,3 +715,218 @@ def test_the_model_is_never_offered_the_escalate_tool() -> None:
     names = {spec["function"]["name"] for spec in TOOL_SPECS}
 
     assert "escalate_to_human" not in names
+
+
+# --- decide: code checks every refund and plan change before it is offered for approval ---
+
+ORDERS_PATH = "/api/v1/me/orders"
+SUBSCRIPTION_ID = "00000000-0000-4000-8000-000000000301"
+SUBSCRIPTION_JSON = {
+    "id": SUBSCRIPTION_ID,
+    "planCode": "pro-monthly",
+    "planName": "Pro",
+    "priceCents": 4900,
+    "currency": "USD",
+    "billingInterval": "MONTH",
+    "status": "ACTIVE",
+    "currentPeriodEnd": "2026-12-29T10:00:00Z",
+}
+ALL_POLICIES = [
+    {"slug": slug, "title": slug, "body": "Example policy.", "score": 0.4}
+    for slug in ("refund-policy", "duplicate-charge-policy", "plan-change-policy")
+]
+JUST_AFTER_CHARGE = datetime(2026, 11, 30, 9, 0, tzinfo=UTC)
+
+
+def account(request: httpx.Request) -> httpx.Response:
+    """Every policy is retrieved; the account is T-DEMO-1's."""
+    if request.method == "POST" and request.url.path == HANDOFFS_PATH:
+        return handoff_recorded(request)
+    if request.url.path == KB_PATH:
+        return httpx.Response(200, json=ALL_POLICIES)
+    if request.url.path.startswith("/api/v1/me/subscriptions/"):
+        return httpx.Response(200, json=SUBSCRIPTION_JSON)
+    return httpx.Response(200, json=ORDERS_JSON)
+
+
+def run_with(action: RecommendedAction, now: datetime = JUST_AFTER_CHARGE, handler=account):  # type: ignore[no-untyped-def]
+    sent: list[httpx.Request] = []
+    draft = CLEAN_DRAFT.model_copy(update={"recommended_actions": [action]})
+    llm = FakeLlm(turns=[ANSWER], drafts=[draft])
+    result = run_ticket(TICKET, llm, client(handler, sent), NoSleep().policy(), now=lambda: now)
+    return result, sent
+
+
+def handoff_posts(sent: list[httpx.Request]) -> list[str]:
+    return [json.loads(r.content)["reason"] for r in sent if r.method == "POST"]
+
+
+def test_duplicate_refund_is_checked_and_offered_for_approval() -> None:
+    result, sent = run_with(REFUND)
+
+    assert result.outcome == "answered"
+    assert "decide:approval_needed(issue_refund)" in result.trace
+    assert result.draft is not None
+    assert result.draft.recommended_actions[0].needs_approval is True
+    assert handoff_posts(sent) == []
+
+
+def test_decide_re_reads_the_orders_after_the_draft() -> None:
+    # ANSWER makes no tool calls, so the only orders read is decide's own.
+    result, sent = run_with(REFUND)
+
+    assert [r.url.path for r in sent if r.method == "GET"] == [KB_PATH, ORDERS_PATH]
+    assert result.trace.index("respond") < result.trace.index("decide")
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        (REFUND.model_copy(update={"amount_cents": 9800}), "refund_exceeds_charge"),
+        (
+            REFUND.model_copy(update={"order_id": "00000000-0000-4000-8000-000000000401"}),
+            "not_a_duplicate",
+        ),
+        (
+            REFUND.model_copy(update={"policy": "refund-policy"}),
+            "refund_out_of_window",
+        ),
+        (
+            REFUND.model_copy(update={"order_id": "00000000-0000-4000-8000-000000000499"}),
+            "tool_not_found",  # not one of this customer's orders
+        ),
+        (REFUND.model_copy(update={"order_id": None}), "tool_invalid_input"),
+        (REFUND.model_copy(update={"amount_cents": None}), "tool_invalid_input"),
+    ],
+)
+def test_a_refund_that_breaks_a_rule_is_handed_off_with_its_reason(
+    action: RecommendedAction, reason: str
+) -> None:
+    result, sent = run_with(action, now=datetime(2026, 12, 20, 9, 0, tzinfo=UTC))
+
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == reason
+    assert result.draft is None
+    assert result.answer == HANDOFF_MESSAGE
+    assert handoff_posts(sent) == [reason]
+
+
+def test_refund_policy_inside_the_window_is_offered_for_approval() -> None:
+    action = REFUND.model_copy(update={"policy": "refund-policy"})
+
+    result, _ = run_with(action, now=datetime(2026, 12, 13, 10, 3, tzinfo=UTC))  # day 14
+
+    assert result.outcome == "answered"
+
+
+def test_failed_re_read_is_handed_off() -> None:
+    def orders_down(request: httpx.Request) -> httpx.Response:
+        if request.url.path == ORDERS_PATH:
+            return httpx.Response(500)
+        return account(request)
+
+    result, sent = run_with(REFUND, handler=orders_down)
+
+    assert result.handoff_reason == "tool_backend_error"
+    assert handoff_posts(sent) == ["tool_backend_error"]
+
+
+def plan_change(plan_code: str | None) -> RecommendedAction:
+    return RecommendedAction(
+        action="change_plan",
+        subscription_id=SUBSCRIPTION_ID,
+        plan_code=plan_code,
+        reason="asked to upgrade",
+        policy="plan-change-policy",
+        needs_approval=False,
+    )
+
+
+def test_plan_change_re_reads_the_subscription_and_needs_approval() -> None:
+    result, sent = run_with(plan_change("team-monthly"))
+
+    assert result.outcome == "answered"
+    assert "decide:approval_needed(change_plan)" in result.trace
+    assert f"/api/v1/me/subscriptions/{SUBSCRIPTION_ID}" in [r.url.path for r in sent]
+    assert result.draft is not None
+    assert result.draft.recommended_actions[0].needs_approval is True
+
+
+@pytest.mark.parametrize(
+    ("plan_code", "reason"), [("pro-monthly", "plan_not_allowed"), (None, "tool_invalid_input")]
+)
+def test_plan_change_to_the_same_or_no_plan_is_handed_off(
+    plan_code: str | None, reason: str
+) -> None:
+    result, sent = run_with(plan_change(plan_code))
+
+    assert result.handoff_reason == reason
+    assert handoff_posts(sent) == [reason]
+
+
+def test_draft_without_money_actions_skips_decide() -> None:
+    result, sent = run_with(RecommendedAction(action="add_note", reason="renewal failed"))
+
+    assert result.outcome == "answered"
+    assert "decide" not in result.trace
+    assert [r.url.path for r in sent] == [KB_PATH]
+
+
+def test_cancellation_skips_the_rules_but_still_needs_approval() -> None:
+    cancel = RecommendedAction(action="cancel_subscription", reason="asked to cancel")
+
+    result, sent = run_with(cancel)
+
+    assert result.outcome == "answered"
+    assert "decide" not in result.trace
+    assert result.draft is not None
+    assert result.draft.recommended_actions[0].needs_approval is True
+
+
+def test_a_handed_off_refund_never_reaches_the_customer() -> None:
+    promise = "Good news: your $98.00 refund for the duplicate charge is on its way."
+    too_much = REFUND.model_copy(update={"amount_cents": 9800})
+    draft = CLEAN_DRAFT.model_copy(
+        update={"recommended_actions": [too_much], "customer_reply": promise}
+    )
+    sent: list[httpx.Request] = []
+    llm = FakeLlm(turns=[ANSWER], drafts=[draft])
+
+    result = run_ticket(
+        TICKET, llm, client(account, sent), NoSleep().policy(), now=lambda: JUST_AFTER_CHARGE
+    )
+
+    assert result.handoff_reason == "refund_exceeds_charge"
+    assert result.answer == HANDOFF_MESSAGE
+    assert result.draft is None
+    assert "refund" not in result.answer.lower()
+
+
+def test_an_offset_less_order_timestamp_is_a_backend_error_and_hands_off() -> None:
+    naive_orders = [{**o, "createdAt": str(o["createdAt"]).rstrip("Z")} for o in ORDERS_JSON]
+
+    def naive(request: httpx.Request) -> httpx.Response:
+        if request.url.path == ORDERS_PATH:
+            return httpx.Response(200, json=naive_orders)
+        return account(request)
+
+    result, sent = run_with(REFUND, handler=naive)
+
+    assert "decide:failed(backend_error)" in result.trace
+    assert result.handoff_reason == "tool_backend_error"
+    assert result.answer == HANDOFF_MESSAGE
+    assert handoff_posts(sent) == ["tool_backend_error"]
+
+
+def test_an_offset_less_subscription_timestamp_is_a_backend_error_and_hands_off() -> None:
+    def naive(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/v1/me/subscriptions/"):
+            return httpx.Response(
+                200, json={**SUBSCRIPTION_JSON, "currentPeriodEnd": "2026-12-29T10:00:00"}
+            )
+        return account(request)
+
+    result, sent = run_with(plan_change("team-monthly"), handler=naive)
+
+    assert result.handoff_reason == "tool_backend_error"
+    assert handoff_posts(sent) == ["tool_backend_error"]

@@ -238,7 +238,8 @@ class HandoffWriteIT extends PostgresContainerSupport {
 	void databaseAcceptsEveryAgentHandoffReason() {
 		var reasons = List.of("out_of_scope", "unknown_tool", "empty_answer", "step_limit", "llm_unavailable",
 				"llm_error", "unsupported_claim", "unsupported_citation", "no_policy", "tool_invalid_input",
-				"tool_unauthorized", "tool_forbidden", "tool_not_found", "tool_backend_error", "tool_conflict");
+				"tool_unauthorized", "tool_forbidden", "tool_not_found", "tool_backend_error", "tool_conflict",
+				"refund_out_of_window", "refund_exceeds_charge", "not_a_duplicate", "plan_not_allowed");
 		for (String reason : reasons) {
 			var ticket = "T-" + UUID.randomUUID();
 			jdbc.sql("INSERT INTO ticket (id, customer_id) VALUES (:t, :c)")

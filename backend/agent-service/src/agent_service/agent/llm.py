@@ -314,6 +314,7 @@ class RecommendedAction(BaseModel):
     amount_cents: int | None = None
     order_id: str | None = None
     subscription_id: str | None = None
+    plan_code: str | None = Field(default=None, description="Target plan for change_plan.")
     reason: str = ""
     policy: str | None = Field(
         default=None, description="Slug of the search_kb policy document this action relies on."
