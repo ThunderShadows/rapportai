@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 # --- Inputs: the model fills these. There is deliberately no customer field anywhere. ---
@@ -64,6 +64,10 @@ HandoffReason = Literal[
     "tool_not_found",
     "tool_backend_error",
     "tool_conflict",
+    "refund_out_of_window",
+    "refund_exceeds_charge",
+    "not_a_duplicate",
+    "plan_not_allowed",
 ]
 
 HANDOFF_SUMMARY_MAX_CHARS = 1000  # code points, the unit support-core counts
@@ -98,7 +102,7 @@ class Subscription(ApiModel):
     currency: str
     billing_interval: str
     status: str
-    current_period_end: datetime
+    current_period_end: AwareDatetime  # decide compares it; an offset-less value is refused
 
 
 class Order(ApiModel):
@@ -107,7 +111,7 @@ class Order(ApiModel):
     amount_cents: int
     currency: str
     status: str
-    created_at: datetime
+    created_at: AwareDatetime  # decide compares it; an offset-less value is refused
 
 
 class KbHit(ApiModel):
