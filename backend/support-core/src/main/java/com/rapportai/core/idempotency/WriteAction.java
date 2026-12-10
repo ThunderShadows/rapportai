@@ -4,7 +4,8 @@ package com.rapportai.core.idempotency;
 public enum WriteAction {
 
 	ADD_NOTE("add_note"), ISSUE_REFUND("issue_refund"), CHANGE_PLAN("change_plan"),
-	CANCEL_SUBSCRIPTION("cancel_subscription"), ESCALATE_TO_HUMAN("escalate_to_human");
+	CANCEL_SUBSCRIPTION("cancel_subscription"), ESCALATE_TO_HUMAN("escalate_to_human"),
+	REQUEST_APPROVAL("request_approval");
 
 	private final String wireName;
 

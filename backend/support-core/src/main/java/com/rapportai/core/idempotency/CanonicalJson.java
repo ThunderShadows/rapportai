@@ -13,14 +13,15 @@ import tools.jackson.databind.ObjectMapper;
 /**
  * SHA-256 of a canonical JSON form of the validated request: object keys sorted, no whitespace,
  * no floating-point numbers (money is integer cents). String values are hashed exactly as given,
- * never trimmed or normalised, so "a" and "a " are different requests.
+ * never trimmed or normalised, so "a" and "a " are different requests. Public so a write can
+ * store the same hash it was keyed with (an approval binds the exact request that was approved).
  */
-final class CanonicalJson {
+public final class CanonicalJson {
 
 	private CanonicalJson() {
 	}
 
-	static byte[] sha256(ObjectMapper mapper, Object request) {
+	public static byte[] sha256(ObjectMapper mapper, Object request) {
 		var out = new StringBuilder();
 		write(mapper, mapper.convertValue(request, Object.class), out);
 		try {

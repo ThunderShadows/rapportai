@@ -115,6 +115,9 @@ Policy limits and evidence requirements: see "Decide rules for refunds and plan 
   example a handoff sequence number), because the key allows one handoff per ticket.
 - Follow-up: a re-run that hands off for a different reason (for example `llm_unavailable` first,
   `no_policy` later) gets `409`, and the queue keeps the first reason. Accepted for now.
+- Follow-up (approvals): after an approval is `REJECTED` or `EXPIRED`, the same key (customer,
+  ticket, `request_approval`, target) replays the old approval, so the same action on the same target
+  cannot be asked again for that ticket. Accepted for Phase A, like re-escalation above.
 
 ### Decide rules for refunds and plan changes (agent side)
 
@@ -141,6 +144,31 @@ There is no automatic decline; telling a customer "no" is left to a person in Ph
   differ from it.
 - support-core re-checks the money rules when the write endpoints are built; these agent rules
   route the ticket, they are not the only guard.
+
+### Approvals (`request_approval`, support-core)
+
+`POST /api/v1/me/approvals` asks a person to approve a refund or plan change; it changes no money or
+plan. `GET /api/v1/me/approvals/{id}` returns the approval's current state (POST returns and replays it
+as created, so the decision is read with GET).
+
+- Body: `ticketId`, `action` (`issue_refund` or `change_plan`), `targetId`, `params`, `reason`,
+  `policy`. `params` is validated per action and must have exactly these fields:
+  `issue_refund` → `orderId` (UUID) and `amountCents` (integer > 0); `change_plan` →
+  `subscriptionId` (UUID) and `planCode` (non-blank). Unknown actions, unknown or missing fields,
+  floats and strings for amounts are `422`. `targetId` must equal the order or subscription in
+  `params` (`422` otherwise).
+- The ticket, order and subscription must be the session customer's; otherwise `404`, the same for
+  missing and another customer's.
+- Idempotency key: ticket + `request_approval` + target. The request hash is the canonical SHA-256 of
+  `{ticketId, action, targetId, params}` after validation, so reordered keys or different
+  whitespace replay; a changed amount or plan on the same target is `409`. A different order is a
+  different target, so a separate approval. `reason` and `policy` are shown to the approver and are
+  not hashed. The approval row stores the same hash, for the later write to match.
+- `params` is stored as `jsonb`, which keeps the same fields and values but not key order or spacing.
+- Status: `PENDING`, `APPROVED`, `REJECTED`, `EXPIRED`, `EXECUTED`. `expires_at` is 72 hours after
+  creation, checked when someone acts on it (no background job). At most one open (`PENDING` or
+  `APPROVED`) approval per customer, ticket, action and target, enforced by a partial unique index.
+  A `PENDING` row past `expires_at` still counts as open until something marks it `EXPIRED`.
 
 ## 5. Invariants
 
