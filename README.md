@@ -68,6 +68,7 @@ policies it cites (or the handoff reason).
 | `SUPPORT_CORE_DB_PASSWORD` | compose, support-core | Password for the `support_core` role |
 | `AGENT_DB_PASSWORD` | compose | Password for the `agent` role (the agent doesn't use a database yet) |
 | `SUPPORT_CORE_SERVICE_API_KEY` | both services | Shared key the agent sends to support-core |
+| `SUPPORT_CORE_APPROVER_API_KEY` | support-core | Key a person uses to approve or reject; must differ from the service key |
 | `SUPPORT_CORE_URL` | agent-service | Where support-core runs |
 | `LLM_PROVIDER`, `LLM_MODEL` | agent-service | `google` or `xai`, and the exact model id |
 | `GOOGLE_API_KEY`, `XAI_API_KEY` | agent-service | Key for the provider you use |

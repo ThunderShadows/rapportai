@@ -169,6 +169,31 @@ as created, so the decision is read with GET).
   creation, checked when someone acts on it (no background job). At most one open (`PENDING` or
   `APPROVED`) approval per customer, ticket, action and target, enforced by a partial unique index.
   A `PENDING` row past `expires_at` still counts as open until something marks it `EXPIRED`.
+- `GET` reports `EXPIRED` for a `PENDING` row past `expires_at`; the read does not change the row.
+
+### Approve and reject (support-core)
+
+`POST /api/v1/approvals/{id}/approve` and `/reject`, with an optional `{"note": ...}` (at most 1,000
+characters, else `422`). Not under `/me`: the approver does not act as the customer.
+
+- Auth: `X-Approver-Key` (the shared approver key, `support-core.approver-api-key`) and
+  `X-Approver-Id`. No service key or `X-Customer-Id`; the session-customer filter skips these paths,
+  and the approver key opens nothing else. A missing or wrong approver key is `401`; the agent's
+  service key without an approver key is `403`; a missing, blank or over-128-character
+  `X-Approver-Id` is `401`. agent-service never holds the approver key, so the agent cannot approve
+  its own requests. Startup fails if the approver key is missing, blank, or equal to the service key.
+- Paths: every request whose path contains `%`-encoding, `;`, `//` or a `.`/`..` segment is refused
+  with `400` before any auth filter. After that the raw path is the path Spring routes on, and both
+  auth filters use the same prefix rule (`ApiPaths`), so no spelling of a path can skip one filter and
+  reach the route behind it. Query strings are not affected.
+- `X-Approver-Id` is not verified in Phase A: anyone holding the approver key can claim any id, and
+  it is stored as `decided_by` as given. Per-person authentication comes with the console.
+- Only a `PENDING` row inside its expiry changes (one conditional `UPDATE ... WHERE status =
+  'PENDING' AND expires_at > now()`), so concurrent deciders have exactly one winner. The same
+  decision again returns the stored result (`200`, the first decider kept); a different decision is
+  `409`; `EXECUTED` is `409`; an unknown id is `404`.
+- A `PENDING` row past `expires_at` is set to `EXPIRED` (no decider) and the call returns `409`. An
+  `APPROVED` or `REJECTED` row past `expires_at` keeps its status and decider.
 
 ## 5. Invariants
 

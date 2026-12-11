@@ -38,9 +38,11 @@ public class ApprovalWriteService {
 	record ApprovalIdentity(String ticketId, String action, String targetId, ApprovalParams params) {
 	}
 
+	/** status reports EXPIRED for an undecided row past its expiry; reads never change the row. */
 	private static final String COLUMNS = """
-			id, ticket_id, action, target_id, params::text, status, reason, policy, decided_by, decided_at,
-			decision_note, expires_at, created_at""";
+			id, ticket_id, action, target_id, params::text,
+			CASE WHEN status = 'PENDING' AND expires_at <= now() THEN 'EXPIRED' ELSE status END,
+			reason, policy, decided_by, decided_at, decision_note, expires_at, created_at""";
 
 	private final JdbcClient jdbc;
 
@@ -77,6 +79,45 @@ public class ApprovalWriteService {
 		var identity = new ApprovalIdentity(request.ticketId(), request.action(), target, params);
 		return idempotency.execute(key, identity,
 				() -> insert(customerId, request, identity, CanonicalJson.sha256(mapper, identity)));
+	}
+
+	/**
+	 * A person approves or rejects. Only a PENDING row inside its expiry changes. The same decision
+	 * again returns the stored result (200); a different one is 409. A PENDING row past expires_at is
+	 * marked EXPIRED, and that change is kept although the response is 409.
+	 */
+	@Transactional(noRollbackFor = ConflictException.class)
+	public ApprovalResponse decide(UUID approvalId, Decision decision, String approverId, String note) {
+		var decided = jdbc.sql("""
+				UPDATE approval SET status = :status, decided_by = :by, decided_at = now(), decision_note = :note
+				WHERE id = :id AND status = 'PENDING' AND expires_at > now()
+				RETURNING""" + " " + COLUMNS) // a text block drops the trailing space
+			.param("status", decision.status())
+			.param("by", approverId)
+			.param("note", note)
+			.param("id", approvalId)
+			.query(this::toResponse)
+			.optional();
+		if (decided.isPresent()) {
+			return decided.get();
+		}
+
+		// Not changed: decided already, expired, or unknown. A concurrent decider has committed by now.
+		var current = jdbc.sql("SELECT " + COLUMNS + " FROM approval WHERE id = :id")
+			.param("id", approvalId)
+			.query(this::toResponse)
+			.optional()
+			.orElseThrow(() -> new NotFoundException("Approval not found."));
+		if (current.status().equals("EXPIRED")) {
+			jdbc.sql("UPDATE approval SET status = 'EXPIRED' WHERE id = :id AND status = 'PENDING'")
+				.param("id", approvalId)
+				.update();
+			throw new ConflictException("The approval expired before a decision was made.");
+		}
+		if (current.status().equals(decision.status())) {
+			return current; // the stored decision, whoever repeats it
+		}
+		throw new ConflictException("The approval is already " + current.status() + ".");
 	}
 
 	@Transactional(readOnly = true)

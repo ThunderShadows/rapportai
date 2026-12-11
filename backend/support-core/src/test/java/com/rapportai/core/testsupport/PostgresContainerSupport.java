@@ -34,7 +34,11 @@ public abstract class PostgresContainerSupport {
 		registry.add("spring.datasource.username", () -> "support_core");
 		registry.add("spring.datasource.password", () -> CORE_PASSWORD);
 		registry.add("support-core.service-api-key", () -> SERVICE_API_KEY);
+		registry.add("support-core.approver-api-key", () -> APPROVER_API_KEY);
 	}
+
+	/** Shared secret a person's tool sends in X-Approver-Key to approve or reject; test value only. */
+	protected static final String APPROVER_API_KEY = "test-approver-key";
 
 	/** Shared secret agent-service must send in X-Service-Key; test value only. */
 	protected static final String SERVICE_API_KEY = "test-service-key";
