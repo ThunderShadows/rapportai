@@ -15,7 +15,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
 /**
- * Guards /api/**. The caller must prove it is agent-service (X-Service-Key) and name the session's
+ * Guards /api/** except approve and reject (see ApproverKeyFilter). The caller must prove it is agent-service (X-Service-Key) and name the session's
  * customer (X-Customer-Id). The customer ID is set by agent-service's tool layer from the ticket,
  * never by the model. Controllers read it only from the request attribute set here.
  */
@@ -39,7 +39,10 @@ public class SessionCustomerFilter extends OncePerRequestFilter {
 
 	@Override
 	protected boolean shouldNotFilter(HttpServletRequest request) {
-		return !request.getRequestURI().startsWith("/api/");
+		// StrictPathFilter has already refused paths that route differently from how they read.
+		// Approve and reject take no customer and no service key; ApproverKeyFilter guards them.
+		var path = request.getRequestURI();
+		return !ApiPaths.isApi(path) || ApiPaths.isApproverPath(path);
 	}
 
 	@Override

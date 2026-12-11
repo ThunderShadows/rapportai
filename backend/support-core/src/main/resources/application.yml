@@ -18,6 +18,9 @@ spring:
 support-core:
   # Shared secret agent-service sends in X-Service-Key. No default: startup fails without it.
   service-api-key: ${SUPPORT_CORE_SERVICE_API_KEY}
+  # Shared secret a person's tool sends in X-Approver-Key to approve or reject. agent-service never
+  # holds it. No default; startup fails if it is missing, blank, or equal to the service key.
+  approver-api-key: ${SUPPORT_CORE_APPROVER_API_KEY}
 
 management:
   endpoints:
