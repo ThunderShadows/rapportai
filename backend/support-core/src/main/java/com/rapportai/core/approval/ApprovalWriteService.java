@@ -120,6 +120,16 @@ public class ApprovalWriteService {
 		throw new ConflictException("The approval is already " + current.status() + ".");
 	}
 
+	/**
+	 * The request_hash an issue_refund approval stores, rebuilt from a refund's ticket, order and
+	 * amount with the same recipe as request(). A refund must match it exactly.
+	 */
+	public byte[] refundHash(String ticketId, UUID orderId, long amountCents) {
+		var params = new ApprovalParams.Refund(orderId, amountCents);
+		return CanonicalJson.sha256(mapper,
+				new ApprovalIdentity(ticketId, "issue_refund", params.target().toString(), params));
+	}
+
 	@Transactional(readOnly = true)
 	public ApprovalResponse get(UUID customerId, UUID approvalId) {
 		return jdbc.sql("SELECT " + COLUMNS + " FROM approval WHERE id = :id AND customer_id = :customer")

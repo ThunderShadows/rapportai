@@ -69,8 +69,11 @@ public sealed interface ApprovalParams {
 		throw new UnprocessableException(field + " must be a UUID string");
 	}
 
-	/** Integers only: 4900.0, "4900" and values beyond a long are refused, never rounded. */
-	private static long positiveCents(Object value) {
+	/**
+	 * Integers only: 4900.0, 1e2, "4900" and values beyond a long are refused, never rounded. Callers
+	 * pass the raw JSON value (bound as Object), so Jackson has not coerced it.
+	 */
+	static long positiveCents(Object value) {
 		if ((value instanceof Integer || value instanceof Long) && ((Number) value).longValue() > 0) {
 			return ((Number) value).longValue();
 		}
