@@ -200,6 +200,50 @@ characters, else `422`). Not under `/me`: the approver does not act as the custo
 - A `PENDING` row past `expires_at` is set to `EXPIRED` (no decider) and the call returns `409`. An
   `APPROVED` or `REJECTED` row past `expires_at` keeps its status and decider.
 
+### Carry out an approved refund (`issue_refund`, support-core)
+
+`POST /api/v1/me/refunds` with `{ticketId, approvalId, orderId, amountCents}`. It carries out one
+`APPROVED` `issue_refund` approval; the agent calls it after resume reads `APPROVED`. Phase A has no
+automatic refund path, so every refund goes through an approval.
+
+- Shape first (`422`, nothing stored): a missing field, or `amountCents` that is not a JSON integer
+  greater than 0 that fits a `long`. `"100"`, `100.0`, `1e2` and values above `Long.MAX_VALUE` are
+  refused, never rounded or converted.
+- Ownership (`404`, missing and another customer's look the same): the ticket must be the
+  customer's in `ticket` (tickets are not registered at intake yet; the dev seed and tests insert
+  them), the order must be the customer's, and the approval must be the customer's, be for
+  `issue_refund`, and belong to `ticketId`.
+- Idempotency key: ticket + `issue_refund` + **approval id**. One approval is one refund, so a
+  second partial refund on the same order needs its own approval and does not replay the first.
+  The key's request hash covers the whole body; the same approval with a different order or amount
+  is `409` from the key.
+- In one transaction, after the key row is inserted:
+  1. lock the approval (`SELECT ... FOR UPDATE`); it must be `APPROVED` and before `expires_at`,
+     else `409` (`PENDING`, `REJECTED`, `EXECUTED`, `EXPIRED`, or `APPROVED` past expiry);
+  2. rebuild the approval's own request hash from `ticketId`, `orderId` and `amountCents` and
+     compare it with `approval.request_hash`; a mismatch is `409`, so only exactly what was
+     approved is carried out;
+  3. lock the order (`SELECT ... FOR UPDATE`); it must be `PAID` or `PARTIALLY_REFUNDED`, and the
+     amount at most the charge minus the `SUCCEEDED` refunds, else `409`;
+  4. insert the refund (`SUCCEEDED`, with `ticket_id` and `approval_id`), set the order to
+     `REFUNDED` or `PARTIALLY_REFUNDED`, and set the approval to `EXECUTED`.
+- **Lock order: approval, then order, everywhere.** Any later write that needs both takes them in
+  this order, so two transactions cannot each hold one and wait for the other. The order lock is
+  what stops two different approvals for the same order from together refunding more than the
+  charge.
+- Every `404` and `409` rolls back the whole transaction: no refund, no key row, the approval and
+  the order unchanged. Nothing on this path uses `noRollbackFor`. The right request can still be
+  sent afterwards.
+- Response `201` `{refundId, ticketId, approvalId, orderId, amountCents, status, createdAt}`; a
+  replay (including after the approval is `EXECUTED`) returns the stored body with
+  `Idempotent-Replayed: true`.
+- Schema (V11): `refund.ticket_id` and `refund.approval_id`, both set or both null (null is left
+  for a later automatic refund); `UNIQUE (approval_id)`; both tied to the same customer by
+  composite foreign keys.
+- Phase A has no payment provider: the refund is recorded as `SUCCEEDED` in the same transaction.
+  A real provider call would need its own idempotency key and a `PENDING` → `SUCCEEDED`/`FAILED`
+  step.
+
 ### Pause and resume (agent side)
 
 When `decide` passes exactly one refund or plan change, the agent asks for approval and pauses.
