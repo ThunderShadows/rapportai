@@ -175,9 +175,41 @@ def handoff_recorded(request: httpx.Request, replayed: bool = False) -> httpx.Re
     return httpx.Response(201, json=body, headers=headers)
 
 
+APPROVALS_PATH = "/api/v1/me/approvals"
+APPROVAL_ID = UUID("00000000-0000-4000-8000-000000000a01")
+
+
+def approval_json(
+    request_body: dict[str, object], status: str, ticket_id: str = "T-DEMO-1"
+) -> dict[str, object]:
+    """support-core's ApprovalResponse. Never-decided rows (PENDING, EXPIRED) have no decider."""
+    decided = status in ("APPROVED", "REJECTED", "EXECUTED")
+    return {
+        "approvalId": str(APPROVAL_ID),
+        "ticketId": ticket_id,
+        "action": request_body["action"],
+        "targetId": request_body["targetId"],
+        "params": request_body["params"],
+        "status": status,
+        "reason": request_body["reason"],
+        "policy": request_body["policy"],
+        "decidedBy": "approver-1" if decided else None,
+        "decidedAt": "2026-11-30T10:00:00Z" if decided else None,
+        "decisionNote": None,
+        "expiresAt": "2026-12-03T09:00:00Z",
+        "createdAt": "2026-11-30T09:00:00Z",
+    }
+
+
+def approval_created(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(201, json=approval_json(json.loads(request.content), "PENDING"))
+
+
 def ok(request: httpx.Request) -> httpx.Response:
     if request.method == "POST" and request.url.path == HANDOFFS_PATH:
         return handoff_recorded(request)
+    if request.method == "POST" and request.url.path == APPROVALS_PATH:
+        return approval_created(request)
     if request.url.path == KB_PATH:
         return httpx.Response(200, json=KB_JSON)
     return httpx.Response(200, json=ORDERS_JSON)
@@ -411,12 +443,12 @@ def test_retrieve_query_is_truncated_to_500_characters() -> None:
     assert sent[0].url.params["q"] == "x" * 500
 
 
-def test_refund_citing_a_retrieved_policy_is_answered_with_the_citation() -> None:
+def test_refund_citing_a_retrieved_policy_keeps_the_citation() -> None:
     llm = FakeLlm(turns=[ANSWER], drafts=[REFUND_DRAFT])  # cites what retrieve found
 
     result = run_ticket(TICKET, llm, client(ok, []), NoSleep().policy())
 
-    assert result.outcome == "answered"
+    assert result.outcome == "awaiting_approval"
     assert result.draft is not None
     assert result.draft.recommended_actions[0].policy == DUPLICATE_POLICY
     assert result.draft.cited_policies == [DUPLICATE_POLICY]  # filled in from the action
@@ -742,6 +774,8 @@ def account(request: httpx.Request) -> httpx.Response:
     """Every policy is retrieved; the account is T-DEMO-1's."""
     if request.method == "POST" and request.url.path == HANDOFFS_PATH:
         return handoff_recorded(request)
+    if request.method == "POST" and request.url.path == APPROVALS_PATH:
+        return approval_created(request)
     if request.url.path == KB_PATH:
         return httpx.Response(200, json=ALL_POLICIES)
     if request.url.path.startswith("/api/v1/me/subscriptions/"):
@@ -758,13 +792,17 @@ def run_with(action: RecommendedAction, now: datetime = JUST_AFTER_CHARGE, handl
 
 
 def handoff_posts(sent: list[httpx.Request]) -> list[str]:
-    return [json.loads(r.content)["reason"] for r in sent if r.method == "POST"]
+    return [
+        json.loads(r.content)["reason"]
+        for r in sent
+        if r.method == "POST" and r.url.path == HANDOFFS_PATH
+    ]
 
 
 def test_duplicate_refund_is_checked_and_offered_for_approval() -> None:
     result, sent = run_with(REFUND)
 
-    assert result.outcome == "answered"
+    assert result.outcome == "awaiting_approval"
     assert "decide:approval_needed(issue_refund)" in result.trace
     assert result.draft is not None
     assert result.draft.recommended_actions[0].needs_approval is True
@@ -816,7 +854,7 @@ def test_refund_policy_inside_the_window_is_offered_for_approval() -> None:
 
     result, _ = run_with(action, now=datetime(2026, 12, 13, 10, 3, tzinfo=UTC))  # day 14
 
-    assert result.outcome == "answered"
+    assert result.outcome == "awaiting_approval"
 
 
 def test_failed_re_read_is_handed_off() -> None:
@@ -845,7 +883,7 @@ def plan_change(plan_code: str | None) -> RecommendedAction:
 def test_plan_change_re_reads_the_subscription_and_needs_approval() -> None:
     result, sent = run_with(plan_change("team-monthly"))
 
-    assert result.outcome == "answered"
+    assert result.outcome == "awaiting_approval"
     assert "decide:approval_needed(change_plan)" in result.trace
     assert f"/api/v1/me/subscriptions/{SUBSCRIPTION_ID}" in [r.url.path for r in sent]
     assert result.draft is not None

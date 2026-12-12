@@ -4,12 +4,20 @@ The customer and the ticket come from the TicketContext; the code supplies the r
 """
 
 from dataclasses import dataclass
+from typing import Any
 
+from agent_service.errors import ToolError
 from agent_service.support_core import SupportCoreClient
 from agent_service.tools.read_tools import TicketContext, _parse_args, _parse_response
-from agent_service.tools.schemas import HANDOFF_SUMMARY_MAX_CHARS, EscalateInput, Handoff
+from agent_service.tools.schemas import (
+    HANDOFF_SUMMARY_MAX_CHARS,
+    Approval,
+    EscalateInput,
+    Handoff,
+)
 
 HANDOFFS_PATH = "/api/v1/me/handoffs"
+APPROVALS_PATH = "/api/v1/me/approvals"
 
 
 @dataclass(frozen=True)
@@ -38,3 +46,25 @@ class WriteTools:
         return EscalationResult(
             handoff=_parse_response(Handoff, result.body), replayed=result.replayed
         )
+
+    def request_approval(
+        self, action: str, target_id: str, params: dict[str, Any], reason: str, policy: str | None
+    ) -> Approval:
+        """Ask a person to approve one refund or plan change. Changes no money or plan."""
+        body = {
+            "ticketId": self._context.ticket_id,
+            "action": action,
+            "targetId": target_id,
+            "params": params,
+            "reason": reason,
+            "policy": policy,
+        }
+        result = self._client.post_json(APPROVALS_PATH, self._context.customer_id, body)
+        approval = _parse_response(Approval, result.body)
+        if (approval.ticket_id, approval.action, approval.target_id) != (
+            self._context.ticket_id,
+            action,
+            target_id,
+        ):
+            raise ToolError("backend_error", "support-core returned a different approval")
+        return approval

@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 from agent_service.errors import ToolError
 from agent_service.support_core import SupportCoreClient
 from agent_service.tools.schemas import (
+    Approval,
     Customer,
     GetCustomerInput,
     GetOrdersInput,
@@ -60,6 +61,13 @@ class ReadTools:
         parsed = _parse_args(SearchKbInput, args)
         params: dict[str, str | int] = {"q": parsed.query, "k": KB_TOP_K}
         return _parse_list(KbHit, self._get("/api/v1/kb/search", params))
+
+    def get_approval(self, approval_id: UUID) -> Approval:
+        """Read a decision. Code calls it on resume; it is not a model tool."""
+        approval = _parse_response(Approval, self._get(f"/api/v1/me/approvals/{approval_id}"))
+        if approval.ticket_id != self._context.ticket_id:
+            raise ToolError("not_found", "the approval belongs to another ticket")
+        return approval
 
     def _get(self, path: str, params: Mapping[str, str | int] | None = None) -> Any:
         # The only place a customer ID enters a request: the ticket context.

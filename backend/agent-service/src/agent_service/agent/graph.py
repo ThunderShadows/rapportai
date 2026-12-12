@@ -1,23 +1,31 @@
 """Agent v1: intake -> triage -> retrieve (policies) -> investigate (read tools, bounded)
--> respond, or a polite handoff.
+-> respond -> decide -> request_approval -> wait_for_approval (paused) ... resume -> act,
+or a polite handoff.
 
 Fail closed: any LLM failure, tool error, unknown tool or the step cap ends in a handoff to a
-human with a recorded reason. The agent never guesses an answer. Its only write is recording its
-own handoff in support-core's queue (escalate_to_human), done by code, never by the model.
+human with a recorded reason. The agent never guesses an answer. Its writes are recording its own
+handoff and asking for one approval, done by code, never by the model. Nothing else is written
+until a person approves and resume_ticket reads that decision from support-core.
+
+Each ticket's run is checkpointed under its ticket id, so a paused run survives a restart.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict, cast
 from uuid import UUID
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command, StateSnapshot, interrupt
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_service.agent.checkpoint import Checkpointing, memory_checkpointing
 from agent_service.agent.claims import find_unsupported_claims
 from agent_service.agent.llm import (
     DraftResponse,
@@ -25,12 +33,16 @@ from agent_service.agent.llm import (
     LlmPort,
     LlmRouter,
     LlmUnavailable,
+    ModelTurn,
+    RecommendedAction,
     RetryPolicy,
+    TriageResult,
 )
 from agent_service.agent.policy_rules import Decision, check_plan_change, check_refund
 from agent_service.errors import ToolError
 from agent_service.support_core import SupportCoreClient
 from agent_service.tools import (
+    APPROVAL_REASON_MAX_CHARS,
     GetCustomerInput,
     GetOrdersInput,
     GetSubscriptionsInput,
@@ -45,6 +57,8 @@ from agent_service.tools import (
 TRIAGE_MISSING_SUMMARY = "Triage did not complete."
 
 MAX_INVESTIGATE_STEPS = 6
+RECURSION_LIMIT = MAX_INVESTIGATE_STEPS * 2 + 14  # every node once, plus the investigate loop
+WAIT = "wait_for_approval"  # the only node a run pauses in
 KB_QUERY_MAX_CHARS = 500  # SearchKbInput's limit; the triage summary is cut to fit
 
 # Recording the handoff can fail, so this must not claim the ticket was passed to anyone.
@@ -135,8 +149,12 @@ class Ticket(BaseModel):
     text: str
 
 
+# already_resuming: another resume of this ticket holds it right now; this call did nothing.
+Outcome = Literal["answered", "handoff", "awaiting_approval", "approved", "already_resuming"]
+
+
 class AgentResult(BaseModel):
-    outcome: Literal["answered", "handoff"]
+    outcome: Outcome
     answer: str
     handoff_reason: str | None
     steps: int
@@ -144,6 +162,7 @@ class AgentResult(BaseModel):
     draft: DraftResponse | None = None  # set only when outcome == "answered"
     llm_calls: list[LlmCall] = Field(default_factory=list)  # every model call, in order
     handoff_id: UUID | None = None  # set when the handoff was recorded in support-core
+    approval_id: UUID | None = None  # set once an approval was requested in support-core
 
 
 class AgentState(TypedDict, total=False):
@@ -157,6 +176,11 @@ class AgentState(TypedDict, total=False):
     handoff_reason: str
     policies: list[str]  # slugs search_kb returned in this ticket; the only citable ones
     handoff_id: UUID  # set when the handoff node recorded the handoff in support-core
+    ticket_id: str  # from the ticket at intake; resume reads the customer from here, never a caller
+    customer_id: UUID
+    approval_action: RecommendedAction  # the one action decide passed
+    approval_id: UUID  # set when support-core created the approval
+    acted: bool  # set when the act step finished; resume never runs it again
 
 
 def _citations(draft: DraftResponse) -> set[str]:
@@ -203,25 +227,52 @@ def _record_handoff(
     return entry, recorded.handoff.handoff_id
 
 
-def run_ticket(
-    ticket: Ticket,
-    llm: LlmPort,
+def _approval_target(action: RecommendedAction) -> tuple[str, dict[str, Any]]:
+    """The approval's target and params, in the exact shape support-core validates and hashes."""
+    if action.action == "issue_refund" and action.order_id and action.amount_cents is not None:
+        return action.order_id, {"orderId": action.order_id, "amountCents": action.amount_cents}
+    if action.action == "change_plan" and action.subscription_id and action.plan_code:
+        params = {"subscriptionId": action.subscription_id, "planCode": action.plan_code}
+        return action.subscription_id, params
+    raise ToolError("invalid_input", f"{action.action} is missing its target")
+
+
+def _act(writes: WriteTools, action: RecommendedAction, approval_id: UUID) -> str:
+    """Carry out an approved action. Returns the trace entry.
+
+    The refund and plan-change endpoints are not built yet, so nothing is written here yet.
+    """
+    return f"act:not_built({action.action})"
+
+
+def _config(ticket_id: str) -> RunnableConfig:
+    # One checkpoint thread per ticket: running a ticket again finds its earlier run.
+    return {"configurable": {"thread_id": ticket_id}, "recursion_limit": RECURSION_LIMIT}
+
+
+class _NoModel:
+    """The model port for resume. Resume only runs steps after the pause; none of them call it."""
+
+    def triage(self, ticket_prompt: str) -> TriageResult:
+        raise RuntimeError("resume never calls the model")
+
+    def investigate_turn(self, messages: Sequence[BaseMessage]) -> ModelTurn:
+        raise RuntimeError("resume never calls the model")
+
+    def draft(self, messages: Sequence[BaseMessage]) -> DraftResponse:
+        raise RuntimeError("resume never calls the model")
+
+
+def _build(
+    context: TicketContext,
+    text: str,
+    router: LlmRouter,
     client: SupportCoreClient,
-    retry: RetryPolicy | None = None,
-    *,
-    fallback: LlmPort | None = None,
-    llm_name: str = "primary",
-    fallback_name: str = "fallback",
-    now: Callable[[], datetime] = lambda: datetime.now(UTC),
-) -> AgentResult:
-    policy = retry or RetryPolicy()
-    router = LlmRouter(
-        llm, policy, primary_name=llm_name, fallback=fallback, fallback_name=fallback_name
-    )
-    # The customer comes from the ticket here, once, before the model sees anything.
-    context = TicketContext(ticket_id=ticket.ticket_id, customer_id=ticket.customer_id)
+    now: Callable[[], datetime],
+    checkpointing: Checkpointing,
+) -> CompiledStateGraph[AgentState, None, AgentState, AgentState]:
     tools = ReadTools(client, context)
-    writes = WriteTools(client, context)  # only the handoff node uses it; not a model tool
+    writes = WriteTools(client, context)  # used by code (handoff, approval, act); not model tools
     handlers: dict[str, Callable[[Mapping[str, Any]], Any]] = {
         "get_customer": tools.get_customer,
         "get_subscriptions": tools.get_subscriptions,
@@ -230,10 +281,17 @@ def run_ticket(
     }
 
     def intake(state: AgentState) -> AgentState:
-        return {"trace": ["intake"], "steps": 0, "messages": []}
+        # The customer comes from the ticket here, once, before the model sees anything.
+        return {
+            "trace": ["intake"],
+            "steps": 0,
+            "messages": [],
+            "ticket_id": context.ticket_id,
+            "customer_id": context.customer_id,
+        }
 
     def triage(state: AgentState) -> AgentState:
-        prompt = f"{TRIAGE_INSTRUCTIONS}\n\n{_ticket_block(ticket.text)}"
+        prompt = f"{TRIAGE_INSTRUCTIONS}\n\n{_ticket_block(text)}"
         try:
             result = router.run("triage", lambda model: model.triage(prompt))
         except LlmUnavailable as exc:
@@ -243,7 +301,7 @@ def run_ticket(
             return {"trace": trace, "handoff_reason": "out_of_scope", "summary": result.summary}
         messages: list[BaseMessage] = [
             SystemMessage(INVESTIGATE_INSTRUCTIONS),
-            HumanMessage(f"Triage summary: {result.summary}\n\n{_ticket_block(ticket.text)}"),
+            HumanMessage(f"Triage summary: {result.summary}\n\n{_ticket_block(text)}"),
         ]
         return {"trace": trace, "messages": messages, "summary": result.summary}
 
@@ -378,6 +436,7 @@ def run_ticket(
         """Code checks each refund and plan change against data it reads itself."""
         trace = [*state["trace"], "decide"]
         orders: list[Order] | None = None  # read once, only if a refund needs it
+        passed: list[RecommendedAction] = []
         try:
             for action in state["draft"].recommended_actions:
                 if action.action == "issue_refund":
@@ -402,12 +461,63 @@ def run_ticket(
                     reason = decision.handoff_reason
                     return {"trace": [*trace, f"decide:{reason}"], "handoff_reason": reason}
                 trace.append(f"decide:approval_needed({action.action})")
+                passed.append(action)
         except ToolError as exc:
             return {
                 "trace": [*trace, f"decide:failed({exc.kind})"],
                 "handoff_reason": f"tool_{exc.kind}",
             }
-        return {"trace": trace}
+        # Counted after every rule ran: a failed rule above already handed off with its reason.
+        if len(passed) > 1:  # one approval per ticket for now
+            return {
+                "trace": [*trace, "decide:multiple_approvals"],
+                "handoff_reason": "multiple_approvals",
+            }
+        return {"trace": trace, "approval_action": passed[0]} if passed else {"trace": trace}
+
+    def request_approval(state: AgentState) -> AgentState:
+        """Create the approval. Never re-run on resume: the run pauses in the next node."""
+        action = state["approval_action"]
+        reason = action.reason.strip() or state["draft"].findings.strip()
+        try:
+            target, params = _approval_target(action)
+            approval = writes.request_approval(
+                action.action, target, params, reason[:APPROVAL_REASON_MAX_CHARS], action.policy
+            )
+        except ToolError as exc:
+            return {
+                "trace": [*state["trace"], f"approval:failed({exc.kind})"],
+                "handoff_reason": f"tool_{exc.kind}",
+            }
+        return {
+            "trace": [*state["trace"], f"approval:requested({approval.approval_id})"],
+            "approval_id": approval.approval_id,
+        }
+
+    def wait_for_approval(state: AgentState) -> AgentState:
+        """Pause here until resume_ticket. On resume LangGraph runs this node again from the top,
+        so it creates nothing. The resume value is ignored: the decision is read from support-core.
+        """
+        interrupt({"approval_id": str(state["approval_id"])})
+        trace = [*state["trace"], "approval:resumed"]
+        try:
+            approval = tools.get_approval(state["approval_id"])
+        except ToolError as exc:
+            return {
+                "trace": [*trace, f"approval:failed({exc.kind})"],
+                "handoff_reason": f"tool_{exc.kind}",
+            }
+        trace.append(f"approval:{approval.status.lower()}")
+        if approval.status == "APPROVED":
+            return {"trace": trace}
+        # PENDING cannot reach here (resume_ticket checks first); EXECUTED means someone else
+        # already carried it out. Both are unexpected, so fail closed.
+        reasons = {"REJECTED": "approval_rejected", "EXPIRED": "approval_expired"}
+        return {"trace": trace, "handoff_reason": reasons.get(approval.status, "tool_conflict")}
+
+    def act(state: AgentState) -> AgentState:
+        entry = _act(writes, state["approval_action"], state["approval_id"])
+        return {"trace": [*state["trace"], entry], "acted": True}
 
     def after_respond(state: AgentState) -> str:
         if state.get("handoff_reason"):
@@ -417,7 +527,15 @@ def run_ticket(
         return "decide" if needs_check else END
 
     def after_decide(state: AgentState) -> str:
-        return "handoff" if state.get("handoff_reason") else END
+        if state.get("handoff_reason"):
+            return "handoff"
+        return "request_approval" if state.get("approval_action") else END
+
+    def after_request(state: AgentState) -> str:
+        return "handoff" if state.get("handoff_reason") else WAIT
+
+    def after_wait(state: AgentState) -> str:
+        return "handoff" if state.get("handoff_reason") else "act"
 
     graph = StateGraph(AgentState)
     graph.add_node("intake", intake)
@@ -426,6 +544,9 @@ def run_ticket(
     graph.add_node("investigate", investigate)
     graph.add_node("respond", respond)
     graph.add_node("decide", decide)
+    graph.add_node("request_approval", request_approval)
+    graph.add_node(WAIT, wait_for_approval)
+    graph.add_node("act", act)
     graph.add_node("handoff", handoff)
     graph.add_edge(START, "intake")
     graph.add_edge("intake", "triage")
@@ -435,19 +556,120 @@ def run_ticket(
         "investigate", after_investigate, ["investigate", "respond", "handoff"]
     )
     graph.add_conditional_edges("respond", after_respond, ["decide", "handoff", END])
-    graph.add_conditional_edges("decide", after_decide, ["handoff", END])
+    graph.add_conditional_edges("decide", after_decide, ["handoff", "request_approval", END])
+    graph.add_conditional_edges("request_approval", after_request, ["handoff", WAIT])
+    graph.add_conditional_edges(WAIT, after_wait, ["handoff", "act"])
+    graph.add_edge("act", END)
     graph.add_edge("handoff", END)
+    return graph.compile(checkpointer=checkpointing.saver)
 
-    raw_final = graph.compile().invoke({}, {"recursion_limit": MAX_INVESTIGATE_STEPS * 2 + 10})
-    final = cast(AgentState, raw_final)
+
+def _result(snapshot: StateSnapshot, llm_calls: list[LlmCall]) -> AgentResult:
+    final = cast(AgentState, snapshot.values)
     reason = final.get("handoff_reason")
+    if reason:
+        outcome: Outcome = "handoff"
+    elif final.get("acted"):
+        outcome = "approved"
+    elif snapshot.next:  # paused for a decision, or another resume is acting right now
+        outcome = "awaiting_approval"
+    else:
+        outcome = "answered"
     return AgentResult(
-        outcome="handoff" if reason else "answered",
+        outcome=outcome,
         answer=final.get("answer", HANDOFF_MESSAGE),
         handoff_reason=reason,
         steps=final.get("steps", 0),
         trace=final.get("trace", []),
         draft=None if reason else final.get("draft"),
-        llm_calls=router.calls,
+        llm_calls=llm_calls,
         handoff_id=final.get("handoff_id"),
+        approval_id=final.get("approval_id"),
     )
+
+
+def run_ticket(
+    ticket: Ticket,
+    llm: LlmPort,
+    client: SupportCoreClient,
+    retry: RetryPolicy | None = None,
+    *,
+    fallback: LlmPort | None = None,
+    llm_name: str = "primary",
+    fallback_name: str = "fallback",
+    now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    checkpointing: Checkpointing | None = None,
+) -> AgentResult:
+    """Run a ticket until it is answered, handed off, or paused for approval.
+
+    A ticket that already ran is not started again: a paused one returns its approval, a finished
+    one its stored result, and one whose process died mid-run continues from its last step.
+    Without `checkpointing`, the run is kept in memory for this call only.
+    """
+    router = LlmRouter(
+        llm,
+        retry or RetryPolicy(),
+        primary_name=llm_name,
+        fallback=fallback,
+        fallback_name=fallback_name,
+    )
+    context = TicketContext(ticket_id=ticket.ticket_id, customer_id=ticket.customer_id)
+    graph = _build(
+        context, ticket.text, router, client, now, checkpointing or memory_checkpointing()
+    )
+    config = _config(ticket.ticket_id)
+    snapshot = graph.get_state(config)
+    if not snapshot.values:
+        graph.invoke({}, config)
+    elif snapshot.next and snapshot.next != (WAIT,):
+        graph.invoke(None, config)  # continue a run that stopped mid-way
+    return _result(graph.get_state(config), router.calls)
+
+
+def _graph_for(
+    ticket_id: str, client: SupportCoreClient, checkpointing: Checkpointing
+) -> CompiledStateGraph[AgentState, None, AgentState, AgentState]:
+    """The graph of a ticket that already ran, bound to the customer saved in its state."""
+    saved = checkpointing.saver.get_tuple(_config(ticket_id))
+    if saved is None:
+        raise LookupError("no saved run for this ticket")
+    context = TicketContext(
+        ticket_id=ticket_id, customer_id=saved.checkpoint["channel_values"]["customer_id"]
+    )
+    router = LlmRouter(_NoModel(), RetryPolicy())
+    return _build(context, "", router, client, lambda: datetime.now(UTC), checkpointing)
+
+
+def resume_ticket(
+    ticket_id: str, client: SupportCoreClient, *, checkpointing: Checkpointing
+) -> AgentResult:
+    """Continue a paused ticket once a person has decided. Takes no decision: it reads it.
+
+    Safe to call any number of times. Still PENDING: stays paused, nothing changes. Already acted
+    or handed off: returns the stored result. Another resume of the same ticket running: returns
+    `already_resuming` at once, without waiting and without doing anything.
+    """
+    config = _config(ticket_id)
+    with checkpointing.lock(ticket_id) as ours:
+        graph = _graph_for(ticket_id, client, checkpointing)
+        snapshot = graph.get_state(config)
+        if not ours:
+            return _result(snapshot, []).model_copy(update={"outcome": "already_resuming"})
+        if snapshot.next not in ((WAIT,), ("act",)):
+            return _result(snapshot, [])
+        if snapshot.next == (WAIT,):
+            tools = ReadTools(
+                client,
+                TicketContext(ticket_id=ticket_id, customer_id=snapshot.values["customer_id"]),
+            )
+            try:
+                if tools.get_approval(snapshot.values["approval_id"]).status == "PENDING":
+                    return _result(snapshot, [])  # not decided yet: the run is not resumed
+            except ToolError:
+                pass  # the resumed step reads it again and hands off with the error
+            graph.invoke(Command(resume="read the decision"), config)  # carries no decision
+        else:
+            # The process died inside act, before its result was saved. act runs again; the
+            # write's idempotency key makes the repeat a replay.
+            graph.invoke(None, config)
+        return _result(graph.get_state(config), [])

@@ -172,7 +172,7 @@ def test_unexpected_response_shape_is_a_backend_error() -> None:
 
 # --- The reason list, kept in sync with support-core and with what the graph can emit ---
 
-SUPPORT_CORE_REASONS = {  # V8__handoff_decide_reasons.sql CHECK and HandoffReasons.java
+SUPPORT_CORE_REASONS = {  # V10__handoff_approval_reasons.sql CHECK and HandoffReasons.java
     "out_of_scope",
     "unknown_tool",
     "empty_answer",
@@ -192,6 +192,9 @@ SUPPORT_CORE_REASONS = {  # V8__handoff_decide_reasons.sql CHECK and HandoffReas
     "refund_exceeds_charge",
     "not_a_duplicate",
     "plan_not_allowed",
+    "multiple_approvals",
+    "approval_rejected",
+    "approval_expired",
 }
 GRAPH_FIXED_REASONS = {
     "out_of_scope",
@@ -205,6 +208,9 @@ GRAPH_FIXED_REASONS = {
     "refund_exceeds_charge",
     "not_a_duplicate",
     "plan_not_allowed",
+    "multiple_approvals",
+    "approval_rejected",  # resume
+    "approval_expired",
 }
 
 

@@ -2,7 +2,8 @@
 
     uv run python -m agent_service.demo [path/to/tickets.json]
 
-Needs SUPPORT_CORE_URL, SUPPORT_CORE_SERVICE_API_KEY, LLM_PROVIDER, LLM_MODEL and the provider key.
+Needs SUPPORT_CORE_URL, SUPPORT_CORE_SERVICE_API_KEY, LLM_PROVIDER, LLM_MODEL, the provider key,
+and AGENT_CHECKPOINTER (plus AGENT_DB_URL for postgres).
 """
 
 import json
@@ -11,6 +12,7 @@ import sys
 import time
 from pathlib import Path
 
+from agent_service.agent.checkpoint import open_checkpointing
 from agent_service.agent.graph import TOOL_SPECS, Ticket, run_ticket
 from agent_service.agent.llm import ChatModelLlm, get_chat_model, get_fallback_chat_model
 from agent_service.support_core import SupportCoreClient, SupportCoreSettings
@@ -28,35 +30,39 @@ def main(argv: list[str]) -> int:
     fallback_name = configured[1] if configured else "none"
     print(f"primary: {llm_name} | fallback: {fallback_name}")
     try:
-        for raw in json.loads(path.read_text()):
-            ticket = Ticket.model_validate(raw)
-            started = time.monotonic()
-            result = run_ticket(
-                ticket,
-                llm,
-                client,
-                fallback=fallback,
-                llm_name=llm_name,
-                fallback_name=fallback_name,
-            )
-            elapsed = time.monotonic() - started
-            print(
-                f"\n=== {ticket.ticket_id} -> {result.outcome}"
-                + (f" ({result.handoff_reason})" if result.handoff_reason else "")
-                + f" in {elapsed:.1f} s"
-            )
-            print("trace:", " -> ".join(result.trace))
-            for c in result.llm_calls:
-                print(f"llm_call: {c.step:<11} {c.model:<24} {c.outcome:<7} {c.seconds:5.2f} s")
-            if result.draft is not None:
-                print("findings:", result.draft.findings)
-                print("cited policies:", ", ".join(result.draft.cited_policies) or "none")
-                for action in result.draft.recommended_actions:
-                    print("recommended:", action.model_dump_json(exclude_none=True))
-                print("suggested reply (for a human to send):", result.draft.customer_reply)
-            else:
-                print("handoff id:", result.handoff_id or "not recorded")
-                print("customer message:", result.answer)
+        with open_checkpointing(os.environ) as checkpointing:  # fails here, before any ticket
+            for raw in json.loads(path.read_text()):
+                ticket = Ticket.model_validate(raw)
+                started = time.monotonic()
+                result = run_ticket(
+                    ticket,
+                    llm,
+                    client,
+                    fallback=fallback,
+                    llm_name=llm_name,
+                    fallback_name=fallback_name,
+                    checkpointing=checkpointing,
+                )
+                elapsed = time.monotonic() - started
+                print(
+                    f"\n=== {ticket.ticket_id} -> {result.outcome}"
+                    + (f" ({result.handoff_reason})" if result.handoff_reason else "")
+                    + f" in {elapsed:.1f} s"
+                )
+                print("trace:", " -> ".join(result.trace))
+                for c in result.llm_calls:
+                    print(f"llm_call: {c.step:<11} {c.model:<24} {c.outcome:<7} {c.seconds:5.2f} s")
+                if result.draft is not None:
+                    print("findings:", result.draft.findings)
+                    print("cited policies:", ", ".join(result.draft.cited_policies) or "none")
+                    for action in result.draft.recommended_actions:
+                        print("recommended:", action.model_dump_json(exclude_none=True))
+                    print("suggested reply (for a human to send):", result.draft.customer_reply)
+                if result.outcome == "awaiting_approval":
+                    print("waiting for approval:", result.approval_id)
+                if result.draft is None:
+                    print("handoff id:", result.handoff_id or "not recorded")
+                    print("customer message:", result.answer)
     finally:
         client.close()
     return 0

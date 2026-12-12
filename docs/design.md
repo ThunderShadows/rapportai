@@ -94,8 +94,10 @@ Policy limits and evidence requirements: see "Decide rules for refunds and plan 
 - `reason` must be one of the agent's handoff reasons (`out_of_scope`, `unknown_tool`,
   `empty_answer`, `step_limit`, `llm_unavailable`, `llm_error`, `unsupported_claim`,
   `unsupported_citation`, `no_policy`, `tool_invalid_input`, `tool_unauthorized`,
-  `tool_forbidden`, `tool_not_found`, `tool_backend_error`, `tool_conflict`). The list is checked in
-  Java and by a `CHECK` constraint; a new reason needs a migration.
+  `tool_forbidden`, `tool_not_found`, `tool_backend_error`, `tool_conflict`; from `decide`:
+  `refund_out_of_window`, `refund_exceeds_charge`, `not_a_duplicate`, `plan_not_allowed`,
+  `multiple_approvals`; after an approval: `approval_rejected`, `approval_expired`). The list is
+  checked in Java and by a `CHECK` constraint (latest in `V10`); a new reason needs a migration.
 - `summary` is 1–1000 characters, counted in Unicode code points (the unit agent-service cuts
   by), not UTF-16 units; stored exactly as sent.
 - One handoff per ticket: the key is `ticket_id + escalate_to_human + ticket_id`. The request hash
@@ -140,6 +142,9 @@ There is no automatic decline; telling a customer "no" is left to a person in Ph
 - An unknown `plan_code` is not checked by the agent (it cannot read the plan list). support-core
   rejects it when the `change_plan` endpoint is built, and the agent hands off as
   `plan_not_allowed`.
+- Two or more actions that each pass their rule are handed off as `multiple_approvals`: one
+  approval per ticket for now. The count is taken after every rule ran, so a ticket where any
+  action fails a rule is handed off with that rule's reason instead.
 - The 14-day and 24-hour numbers are copies of the seeded policy text; a test fails if they
   differ from it.
 - support-core re-checks the money rules when the write endpoints are built; these agent rules
@@ -194,6 +199,67 @@ characters, else `422`). Not under `/me`: the approver does not act as the custo
   `409`; `EXECUTED` is `409`; an unknown id is `404`.
 - A `PENDING` row past `expires_at` is set to `EXPIRED` (no decider) and the call returns `409`. An
   `APPROVED` or `REJECTED` row past `expires_at` keeps its status and decider.
+
+### Pause and resume (agent side)
+
+When `decide` passes exactly one refund or plan change, the agent asks for approval and pauses.
+Nothing else is written until a person decides and `resume_ticket` reads that decision.
+
+- Two steps: `request_approval` creates the approval (`POST /api/v1/me/approvals`) and stores its id
+  in the run's state; `wait_for_approval` then pauses the run (LangGraph `interrupt()`). They are
+  separate because on resume LangGraph runs the paused step again from its start, so the create
+  call must not be in it.
+- The approval's `reason` is the action's reason, or the draft's findings when that is blank
+  (support-core refuses a blank reason), cut to 1,000 characters. A failed request (`409`, `422`,
+  backend error) is a handoff with the matching `tool_*` reason, and nothing is paused.
+- Each run is checkpointed with the ticket id as its thread id. Running a ticket again does not
+  start a new run: a paused ticket returns `awaiting_approval` with the same approval id; a finished
+  one returns its stored result; a run whose process stopped mid-way continues from its last
+  finished step.
+- `resume_ticket(ticket_id)` takes no decision. It reads `GET /api/v1/me/approvals/{id}` as the
+  customer saved in the run's state (never from a caller or the model), and the paused step reads it
+  again after resuming; any value passed to LangGraph's resume is ignored. An approval that belongs
+  to another ticket is refused (`tool_not_found`).
+  - `PENDING`: the run is not resumed; returns `awaiting_approval` with the same id.
+  - `APPROVED`: the act step runs. The refund and plan-change writes come with their endpoints;
+    until then act writes nothing.
+  - `REJECTED`: handoff `approval_rejected`. `EXPIRED`, including the `EXPIRED` that `GET` reports
+    for a `PENDING` row past `expires_at`: handoff `approval_expired`. The agent never compares
+    `expires_at` with its own clock.
+  - Anything else (`EXECUTED`, a read error): handoff (fail closed).
+- Act runs once. The checkpoint records act as finished, and a later resume returns the stored
+  result without calling support-core. Two resumes of the same ticket at once: each first takes a
+  per-ticket lock that never waits (a Postgres session advisory lock on the ticket id, plus an
+  in-process lock, because advisory locks are reentrant within one session); the one that does not
+  get it returns `already_resuming` at once and does nothing. The lock is session-level
+  (`pg_try_advisory_lock`) on one connection the agent opens for locks only, and is released in a
+  `finally` on that same connection, so a resume that fails does not leave the ticket locked. If the process dies inside act before the checkpoint is
+  saved, the next resume runs act again, and the write's idempotency key (ticket + action + target)
+  makes the repeat a replay. That is the only case that relies on the key.
+- Storage: `AGENT_CHECKPOINTER` is `postgres` or `memory`, with no default. Startup fails if it is
+  missing or unknown, or if `postgres` is chosen and `AGENT_DB_URL` is missing or blank.
+  `AGENT_DB_URL` is the `agent` database as the `agent` role, so checkpoints cannot land in
+  `support_core` (that role cannot connect there). `setup()` runs at every start: it creates or
+  migrates LangGraph's own `checkpoint*` tables and does nothing once they are current. The `agent`
+  role owns the `agent` database and therefore its `public` schema, which is all `setup()` needs.
+  `memory` keeps paused tickets in the process only (tests, local runs).
+- Checkpoints are read back from a database, so only the agent's own state classes
+  (`DraftResponse`, `RecommendedAction`) and LangGraph's built-in types are rebuilt from them;
+  anything else stays plain data.
+- Dependency: `langgraph-checkpoint-postgres` is pinned to 3.2.0. 3.3.0 was skipped because it
+  switched its JSON library to `meteorjson`, a package first published one day earlier; revisit
+  later.
+- Follow-up: support several approvals per ticket (one approval per action, then act on the
+  approved ones).
+- Follow-up: a ticket that ended (answered or handed off) is not run again under the same id, so a
+  retry after, for example, `llm_unavailable` needs a new ticket id.
+- Follow-up: if the dedicated lock connection drops, Postgres releases every advisory lock held on
+  it, so another resume of the same ticket can start while the first is still running. The
+  checkpoint still stops a second act once the first finished, and the write's idempotency key
+  covers a repeat inside act. Reconnecting the lock connection is not handled yet.
+- Follow-up: two `run_ticket` calls for the same new ticket at the same time are not locked. Both
+  run the model; the approval's idempotency key gives them one approval (or a `409` handoff if
+  their drafts differ). Resume is locked.
 
 ## 5. Invariants
 
