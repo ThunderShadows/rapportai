@@ -9,6 +9,8 @@ dependencies = [
     "langchain-google-genai>=4.5.3",
     "langchain-xai>=1.4.1",
     "langgraph>=1.2.24",
+    "langgraph-checkpoint-postgres==3.2.0",
+    "psycopg[binary]==3.3.10",
     "uvicorn>=0.54.0",
 ]
 
@@ -37,3 +39,4 @@ strict = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["postgres: needs a real agent database (AGENT_DB_URL); see test_checkpoint_postgres.py"]

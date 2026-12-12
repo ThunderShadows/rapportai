@@ -47,7 +47,7 @@ class SearchKbInput(ToolInput):
 
 
 # Every reason the agent hands a ticket off with. Must match support-core's list (the CHECK in
-# V7__handoff.sql and HandoffReasons.java); a new reason needs a migration there too.
+# V10__handoff_approval_reasons.sql and HandoffReasons.java); a new reason needs a migration there.
 HandoffReason = Literal[
     "out_of_scope",
     "unknown_tool",
@@ -68,9 +68,13 @@ HandoffReason = Literal[
     "refund_exceeds_charge",
     "not_a_duplicate",
     "plan_not_allowed",
+    "multiple_approvals",
+    "approval_rejected",
+    "approval_expired",
 ]
 
 HANDOFF_SUMMARY_MAX_CHARS = 1000  # code points, the unit support-core counts
+APPROVAL_REASON_MAX_CHARS = 1000  # code points; ApprovalRequest.MAX_REASON_CHARS in support-core
 
 
 class EscalateInput(ToolInput):
@@ -121,6 +125,20 @@ class KbHit(ApiModel):
     title: str
     body: str
     score: float
+
+
+# PENDING past expires_at is reported as EXPIRED by support-core's GET; the agent never computes it.
+ApprovalStatus = Literal["PENDING", "APPROVED", "REJECTED", "EXPIRED", "EXECUTED"]
+
+
+class Approval(ApiModel):
+    """An approval request in support-core. An unknown status fails parsing (fail closed)."""
+
+    approval_id: UUID
+    ticket_id: str
+    action: str
+    target_id: str
+    status: ApprovalStatus
 
 
 class Handoff(ApiModel):

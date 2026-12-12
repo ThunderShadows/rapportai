@@ -66,10 +66,12 @@ policies it cites (or the handoff reason).
 | `DB_PORT` | compose | Host port for Postgres (5433). support-core expects 5433 unless you set `SUPPORT_CORE_DB_URL` |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD` | compose | Superuser, used only by the init script |
 | `SUPPORT_CORE_DB_PASSWORD` | compose, support-core | Password for the `support_core` role |
-| `AGENT_DB_PASSWORD` | compose | Password for the `agent` role (the agent doesn't use a database yet) |
+| `AGENT_DB_PASSWORD` | compose | Password for the `agent` role |
 | `SUPPORT_CORE_SERVICE_API_KEY` | both services | Shared key the agent sends to support-core |
 | `SUPPORT_CORE_APPROVER_API_KEY` | support-core | Key a person uses to approve or reject; must differ from the service key |
 | `SUPPORT_CORE_URL` | agent-service | Where support-core runs |
+| `AGENT_CHECKPOINTER` | agent-service | Where paused tickets are kept: `postgres` or `memory` (tests only); no default |
+| `AGENT_DB_URL` | agent-service | The `agent` database as the `agent` role; required for `postgres` |
 | `LLM_PROVIDER`, `LLM_MODEL` | agent-service | `google` or `xai`, and the exact model id |
 | `GOOGLE_API_KEY`, `XAI_API_KEY` | agent-service | Key for the provider you use |
 | `LLM_FALLBACK_PROVIDER`, `LLM_FALLBACK_MODEL` | agent-service | Optional second model; leave both empty for none |

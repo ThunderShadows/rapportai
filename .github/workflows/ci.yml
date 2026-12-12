@@ -44,10 +44,39 @@ jobs:
     defaults:
       run:
         working-directory: backend/agent-service
+    # A throwaway Postgres for the checkpointer tests (the image docker-compose.yml uses). Reachable
+    # only from this runner, so the superuser needs no password and none is stored here.
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      REQUIRE_DB_TESTS: "1" # a missing AGENT_DB_URL fails the Postgres tests instead of skipping
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The real init script creates the agent role and database. The tests then connect as that
+      # role, not the superuser, so they prove its rights are enough. Passwords are random per run.
+      - name: Create the agent database
+        env:
+          PGHOST: localhost
+          POSTGRES_USER: postgres
+        run: |
+          agent_pw="$(openssl rand -hex 16)"
+          echo "::add-mask::$agent_pw"
+          SUPPORT_CORE_DB_PASSWORD="$(openssl rand -hex 16)" AGENT_DB_PASSWORD="$agent_pw" \
+            bash ../../services/db/init/00-databases.sh
+          echo "AGENT_DB_URL=postgresql://agent:${agent_pw}@localhost:5432/agent" >> "$GITHUB_ENV"
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
@@ -61,4 +90,6 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run mypy src tests
-      - run: uv run pytest -q
+      - name: Checkpointer tests against Postgres (as the agent role)
+        run: uv run pytest -v -m postgres
+      - run: uv run pytest -q -m "not postgres"
