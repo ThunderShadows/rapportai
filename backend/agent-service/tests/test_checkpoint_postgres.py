@@ -92,11 +92,11 @@ def test_a_resume_that_failed_inside_act_releases_the_lock(
     # resume that raises does not leave the ticket locked for the next one.
     attempts: list[UUID] = []
 
-    def fails_once(writes: object, action: object, approval_id: UUID) -> str:
+    def fails_once(writes: object, action: object, approval_id: UUID) -> graph.Acted:
         attempts.append(approval_id)
         if len(attempts) == 1:
             raise RuntimeError("act failed")
-        return "act:done"
+        return graph.Acted(entry="act:done", answer="acted")
 
     monkeypatch.setattr(graph, "_act", fails_once)
     ticket = TICKET.model_copy(update={"ticket_id": f"T-PG-{uuid4()}"})
