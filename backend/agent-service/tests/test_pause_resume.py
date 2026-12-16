@@ -486,11 +486,11 @@ def test_a_resume_that_died_inside_act_runs_act_again(monkeypatch: pytest.Monkey
     # target, and a repeat is a replay). This is the one case that relies on that key.
     attempts: list[UUID] = []
 
-    def dies_once(writes: object, action: RecommendedAction, approval_id: UUID) -> str:
+    def dies_once(writes: object, action: RecommendedAction, approval_id: UUID) -> graph.Acted:
         attempts.append(approval_id)
         if len(attempts) == 1:
             raise RuntimeError("process died inside act")
-        return "act:done"
+        return graph.Acted(entry="act:done", answer="acted")
 
     monkeypatch.setattr(graph, "_act", dies_once)
     core = FakeCore()

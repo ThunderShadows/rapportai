@@ -39,6 +39,7 @@ from agent_service.agent.llm import (
     TriageResult,
 )
 from agent_service.agent.policy_rules import Decision, check_plan_change, check_refund
+from agent_service.agent.replies import plan_change_reply, refund_reply
 from agent_service.errors import ToolError
 from agent_service.support_core import SupportCoreClient
 from agent_service.tools import (
@@ -237,12 +238,44 @@ def _approval_target(action: RecommendedAction) -> tuple[str, dict[str, Any]]:
     raise ToolError("invalid_input", f"{action.action} is missing its target")
 
 
-def _act(writes: WriteTools, action: RecommendedAction, approval_id: UUID) -> str:
-    """Carry out an approved action. Returns the trace entry.
+class Acted(BaseModel):
+    """What the act step did: its trace entry and the customer's reply."""
 
-    The refund and plan-change endpoints are not built yet, so nothing is written here yet.
+    model_config = ConfigDict(frozen=True)
+
+    entry: str
+    answer: str
+
+
+def _act(writes: WriteTools, action: RecommendedAction, approval_id: UUID) -> Acted:
+    """Carry out the approved action once, through support-core. Raises ToolError on any failure.
+
+    The body is built from the same values the approval was created from, so it matches the
+    approval's hash. The currency for the reply is read before the write: a failed read hands off
+    with nothing written. A replay (the write already happened) is success.
     """
-    return f"act:not_built({action.action})"
+    _, params = _approval_target(action)
+    if action.action == "issue_refund":
+        orders = writes.reads.get_orders({})  # the same read decide makes
+        order = next((o for o in orders if str(o.id) == params["orderId"]), None)
+        if order is None:
+            raise ToolError("not_found", "not one of this customer's orders")
+        refund = writes.issue_refund(approval_id, params["orderId"], params["amountCents"])
+        entry = f"act:issue_refund({refund.value.refund_id})"
+        answer = refund_reply(refund.value, order.currency)
+        replayed = refund.replayed
+    elif action.action == "change_plan":
+        [subscription] = writes.reads.get_subscriptions(
+            {"subscription_id": params["subscriptionId"]}
+        )
+        change = writes.change_plan(approval_id, params["subscriptionId"], params["planCode"])
+        status = change.value.status.lower()
+        entry = f"act:change_plan:{status}({change.value.plan_change_id})"
+        answer = plan_change_reply(change.value, subscription.currency)
+        replayed = change.replayed
+    else:
+        raise ToolError("invalid_input", f"{action.action} cannot be carried out")
+    return Acted(entry=f"{entry}:replayed" if replayed else entry, answer=answer)
 
 
 def _config(ticket_id: str) -> RunnableConfig:
@@ -516,8 +549,15 @@ def _build(
         return {"trace": trace, "handoff_reason": reasons.get(approval.status, "tool_conflict")}
 
     def act(state: AgentState) -> AgentState:
-        entry = _act(writes, state["approval_action"], state["approval_id"])
-        return {"trace": [*state["trace"], entry], "acted": True}
+        """Runs once per approved ticket. Any failure, a 409 included, hands off (fail closed)."""
+        try:
+            done = _act(writes, state["approval_action"], state["approval_id"])
+        except ToolError as exc:
+            return {
+                "trace": [*state["trace"], f"act:failed({exc.kind})"],
+                "handoff_reason": f"tool_{exc.kind}",
+            }
+        return {"trace": [*state["trace"], done.entry], "acted": True, "answer": done.answer}
 
     def after_respond(state: AgentState) -> str:
         if state.get("handoff_reason"):
@@ -536,6 +576,9 @@ def _build(
 
     def after_wait(state: AgentState) -> str:
         return "handoff" if state.get("handoff_reason") else "act"
+
+    def after_act(state: AgentState) -> str:
+        return "handoff" if state.get("handoff_reason") else END
 
     graph = StateGraph(AgentState)
     graph.add_node("intake", intake)
@@ -559,7 +602,7 @@ def _build(
     graph.add_conditional_edges("decide", after_decide, ["handoff", "request_approval", END])
     graph.add_conditional_edges("request_approval", after_request, ["handoff", WAIT])
     graph.add_conditional_edges(WAIT, after_wait, ["handoff", "act"])
-    graph.add_edge("act", END)
+    graph.add_conditional_edges("act", after_act, ["handoff", END])
     graph.add_edge("handoff", END)
     return graph.compile(checkpointer=checkpointing.saver)
 

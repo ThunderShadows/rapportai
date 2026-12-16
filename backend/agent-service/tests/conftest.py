@@ -12,9 +12,9 @@ def acts(monkeypatch: pytest.MonkeyPatch) -> list[UUID]:
     """Records every run of the act step (the approval id it acted on) instead of acting."""
     calls: list[UUID] = []
 
-    def record(writes: WriteTools, action: RecommendedAction, approval_id: UUID) -> str:
+    def record(writes: WriteTools, action: RecommendedAction, approval_id: UUID) -> graph.Acted:
         calls.append(approval_id)
-        return f"act:{action.action}"
+        return graph.Acted(entry=f"act:{action.action}", answer="acted")
 
     monkeypatch.setattr(graph, "_act", record)
     return calls
