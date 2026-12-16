@@ -80,7 +80,8 @@ public sealed interface ApprovalParams {
 		throw new UnprocessableException("amountCents must be a positive integer");
 	}
 
-	private static String planCode(Object value) {
+	/** A non-blank string of at most 128 characters; a number is refused, never turned into text. */
+	static String planCode(Object value) {
 		if (value instanceof String code && !code.isBlank() && code.length() <= MAX_PLAN_CODE_LENGTH) {
 			return code;
 		}
