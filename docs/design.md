@@ -244,6 +244,67 @@ automatic refund path, so every refund goes through an approval.
   A real provider call would need its own idempotency key and a `PENDING` → `SUCCEEDED`/`FAILED`
   step.
 
+### Carry out an approved plan change (`change_plan`, support-core)
+
+`POST /api/v1/me/plan-changes` with `{ticketId, approvalId, subscriptionId, planCode}`. It carries
+out one `APPROVED` `change_plan` approval. In this version every direction needs an approval; the
+no-approval path for downgrades and same-price changes comes later (key: ticket + `change_plan` +
+subscription id).
+
+- Shape first (`422`, nothing stored): a missing field, or a `planCode` that is not a non-blank JSON
+  string of at most 128 characters (`42` is refused, not turned into `"42"`), or not a known plan.
+- Ownership (`404`, missing and another customer's look the same): the ticket and the subscription
+  must be the customer's, and the approval must be the customer's, be for `change_plan`, and belong
+  to `ticketId`.
+- Idempotency key: ticket + `change_plan` + **approval id**; one approval is one change. The key's
+  request hash covers the whole body; the same approval with a different subscription or plan is
+  `409` from the key.
+- In one transaction, after the key row is inserted:
+  1. lock the approval (`SELECT ... FOR UPDATE`); it must be `APPROVED` and before `expires_at`,
+     else `409`;
+  2. rebuild the approval's own request hash from `ticketId`, `subscriptionId` and `planCode`; a
+     mismatch is `409`;
+  3. lock the subscription (`SELECT ... FOR UPDATE`, the subscription row alone), then read its
+     current plan by id;
+  4. `409` if the subscription is `CANCELED` or `PAST_DUE`, is already on that plan, already has a
+     `SCHEDULED` change, the plans differ in currency or billing interval, or its current period
+     has ended;
+  5. the direction comes from support-core's own prices: higher is `UPGRADE`, lower `DOWNGRADE`,
+     equal `SAME_PRICE`;
+  6. `UPGRADE`: the subscription moves to the new plan now, a `PAID` order is inserted for the
+     prorated difference (none when it rounds to 0), and a `plan_change` row is `APPLIED` with
+     `effective_at` = now. `DOWNGRADE` or `SAME_PRICE`: a `plan_change` row is `SCHEDULED` for
+     `current_period_end`, with no charge, and the subscription keeps its plan;
+  7. the approval is set to `EXECUTED`.
+- Proration: price difference × seconds left ÷ seconds in the period, integers only, **rounded
+  down**. The period is the one `MONTH` or `YEAR` interval (UTC calendar) ending at
+  `current_period_end`; if `current_period_end` is more than one interval away, the request is `409`
+  instead of guessing. Pro to Team halfway through a 31-day month is `(9900 − 4900) / 2 = 2500`
+  cents, matching the plan-change policy example. The time comes from one `Clock` bean, so tests can
+  fix it.
+- The approval binds the subscription and plan code, not the amount. The charge is computed when the
+  change is carried out; since the time left only shrinks, it can only be lower than when it was
+  approved. Plan prices cannot be edited in Phase A.
+- **Lock order: approval, then subscription.** Same rule as refunds: the approval first, then the
+  one row being changed. Lock the subscription without a join: under `READ COMMITTED`, a joined
+  `FOR UPDATE` that waits re-checks the join against the row versions it read first, so a
+  subscription whose `plan_id` changed meanwhile silently drops out of the result.
+- Every `404` and `409` rolls back the whole transaction: no plan change, no order, no key row, the
+  subscription and the approval unchanged. Nothing on this path uses `noRollbackFor`.
+- Response `201` `{planChangeId, ticketId, approvalId, subscriptionId, fromPlanCode, toPlanCode,
+  direction, status, effectiveAt, prorationCents, orderId, createdAt}`; a replay returns the stored
+  body with `Idempotent-Replayed: true`, even after time has moved on.
+- Schema (V12): `plan_change` with `UNIQUE (approval_id)`, at most one `SCHEDULED` change per
+  subscription (partial unique index), only an `UPGRADE` can be `APPLIED`, a `SCHEDULED` row has no
+  charge, and the subscription, order, ticket and approval are all tied to the same customer by
+  composite foreign keys.
+- Follow-up: nothing applies `SCHEDULED` changes at `current_period_end` yet (renewal job).
+- Follow-up: `get_subscription` does not show a scheduled change yet.
+- Follow-up: a `TRIALING` subscription can be upgraded and is charged the prorated difference; the
+  policy does not cover trials.
+- Follow-up: an upgrade charge is a plain `PAID` order linked from `plan_change.order_id`; orders
+  have no type column.
+
 ### Pause and resume (agent side)
 
 When `decide` passes exactly one refund or plan change, the agent asks for approval and pauses.

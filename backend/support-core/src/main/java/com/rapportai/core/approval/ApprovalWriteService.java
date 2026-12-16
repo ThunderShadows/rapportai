@@ -130,6 +130,16 @@ public class ApprovalWriteService {
 				new ApprovalIdentity(ticketId, "issue_refund", params.target().toString(), params));
 	}
 
+	/**
+	 * The request_hash a change_plan approval stores, rebuilt from a plan change's ticket, subscription
+	 * and plan code with the same recipe as request(). A plan change must match it exactly.
+	 */
+	public byte[] planChangeHash(String ticketId, UUID subscriptionId, String planCode) {
+		var params = new ApprovalParams.PlanChange(subscriptionId, planCode);
+		return CanonicalJson.sha256(mapper,
+				new ApprovalIdentity(ticketId, "change_plan", params.target().toString(), params));
+	}
+
 	@Transactional(readOnly = true)
 	public ApprovalResponse get(UUID customerId, UUID approvalId) {
 		return jdbc.sql("SELECT " + COLUMNS + " FROM approval WHERE id = :id AND customer_id = :customer")
