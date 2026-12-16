@@ -326,8 +326,28 @@ Nothing else is written until a person decides and `resume_ticket` reads that de
   again after resuming; any value passed to LangGraph's resume is ignored. An approval that belongs
   to another ticket is refused (`tool_not_found`).
   - `PENDING`: the run is not resumed; returns `awaiting_approval` with the same id.
-  - `APPROVED`: the act step runs. The refund and plan-change writes come with their endpoints;
-    until then act writes nothing.
+  - `APPROVED`: the act step carries out the approved action once:
+    1. it builds the body from the same values the approval was created from (so it matches the
+       approval's hash), plus `ticketId` and `approvalId`; the customer comes from the ticket's
+       state. `issue_refund` → `POST /api/v1/me/refunds`, `change_plan` →
+       `POST /api/v1/me/plan-changes`; any other action is `tool_invalid_input`;
+    2. before writing, it reads the order (refund) or subscription (plan change) for the currency
+       of the reply; a failed read hands off with nothing written;
+    3. it checks the response is the one asked for (ticket, approval, order and amount, or
+       subscription and plan code); a mismatch, or an unknown status or direction, is
+       `tool_backend_error`;
+    4. trace: `act:issue_refund(<refundId>)`, `act:change_plan:applied(<id>)` or
+       `act:change_plan:scheduled(<id>)`, with `:replayed` added on a replay. A replay is success.
+    5. the customer's reply is replaced by a fixed template filled from support-core's response,
+       never from the model: "Your refund of 49.00 USD has been issued."; "Your plan is now
+       <plan>. We charged 25.00 USD for the rest of this billing period." (the second sentence
+       only when something was charged); "Your plan will change to <plan> on 31 Jan 2027."
+       Amounts are formatted from integer cents. The plan is named by its code until
+       support-core returns plan names.
+    - Any failure, a `409` included, hands off with the matching reason (`tool_conflict`,
+      `tool_not_found`, `tool_invalid_input`, `tool_backend_error`). A timeout or `5xx` is not
+      retried: the write may have committed, so the person handling the handoff checks the
+      approval (`EXECUTED` means it happened). A handed-off ticket is not acted on again.
   - `REJECTED`: handoff `approval_rejected`. `EXPIRED`, including the `EXPIRED` that `GET` reports
     for a `PENDING` row past `expires_at`: handoff `approval_expired`. The agent never compares
     `expires_at` with its own clock.

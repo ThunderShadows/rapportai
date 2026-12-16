@@ -148,3 +148,32 @@ class Handoff(ApiModel):
     ticket_id: str
     reason: str
     created_at: datetime
+
+
+class Refund(ApiModel):
+    """A carried-out refund. support-core records only SUCCEEDED; anything else fails parsing."""
+
+    refund_id: UUID
+    ticket_id: str
+    approval_id: UUID
+    order_id: UUID
+    amount_cents: int
+    status: Literal["SUCCEEDED"]
+    created_at: datetime
+
+
+class PlanChange(ApiModel):
+    """A carried-out plan change. An unknown direction or status fails parsing (fail closed)."""
+
+    plan_change_id: UUID
+    ticket_id: str
+    approval_id: UUID
+    subscription_id: UUID
+    from_plan_code: str
+    to_plan_code: str
+    direction: Literal["UPGRADE", "DOWNGRADE", "SAME_PRICE"]
+    status: Literal["APPLIED", "SCHEDULED"]
+    effective_at: AwareDatetime
+    proration_cents: int
+    order_id: UUID | None
+    created_at: datetime

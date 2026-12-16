@@ -12,10 +12,12 @@ from agent_service.tools.schemas import (
     HandoffReason,
     KbHit,
     Order,
+    PlanChange,
+    Refund,
     SearchKbInput,
     Subscription,
 )
-from agent_service.tools.write_tools import EscalationResult, WriteTools
+from agent_service.tools.write_tools import EscalationResult, WriteResult, WriteTools
 
 __all__ = [
     "APPROVAL_REASON_MAX_CHARS",
@@ -30,10 +32,13 @@ __all__ = [
     "HandoffReason",
     "KbHit",
     "Order",
+    "PlanChange",
     "ReadTools",
+    "Refund",
     "SearchKbInput",
     "Subscription",
     "TicketContext",
     "ToolError",
+    "WriteResult",
     "WriteTools",
 ]
