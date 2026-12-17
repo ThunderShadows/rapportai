@@ -244,15 +244,22 @@ automatic refund path, so every refund goes through an approval.
   A real provider call would need its own idempotency key and a `PENDING` → `SUCCEEDED`/`FAILED`
   step.
 
-### Carry out an approved plan change (`change_plan`, support-core)
+### Carry out a plan change (`change_plan`, support-core)
 
-`POST /api/v1/me/plan-changes` with `{ticketId, approvalId, subscriptionId, planCode}`. It carries
-out one `APPROVED` `change_plan` approval. In this version every direction needs an approval; the
-no-approval path for downgrades and same-price changes comes later (key: ticket + `change_plan` +
-subscription id).
+`POST /api/v1/me/plan-changes` with `{ticketId, approvalId, subscriptionId, planCode}`. There are
+two paths, chosen by `approvalId`:
 
-- Shape first (`422`, nothing stored): a missing field, or a `planCode` that is not a non-blank JSON
-  string of at most 128 characters (`42` is refused, not turned into `"42"`), or not a known plan.
+- **With an approval:** it carries out one `APPROVED` `change_plan` approval, in any direction.
+- **Without an approval** (`approvalId` missing or `null`): a downgrade or same-price change, as the
+  plan-change policy allows. support-core decides the direction from its own prices; an upgrade is
+  `409` and must go through an approval.
+
+The list below is the approval path; the no-approval path is described after it, before the
+follow-ups.
+
+- Shape first (`422`, nothing stored): a missing `ticketId`, `subscriptionId` or `planCode`, or a
+  `planCode` that is not a non-blank JSON string of at most 128 characters (`42` is refused, not
+  turned into `"42"`), or not a known plan.
 - Ownership (`404`, missing and another customer's look the same): the ticket and the subscription
   must be the customer's, and the approval must be the customer's, be for `change_plan`, and belong
   to `ticketId`.
@@ -300,12 +307,38 @@ subscription id).
   subscription (partial unique index), only an `UPGRADE` can be `APPLIED`, a `SCHEDULED` row has no
   charge, and the subscription, order, ticket and approval are all tied to the same customer by
   composite foreign keys.
+- **No-approval path** (`approvalId` missing or `null`):
+  - Shape and ownership exactly as above (`422`, `404`), without the approval.
+  - Idempotency key: ticket + `change_plan` + **subscription id**. The request hash covers
+    `{ticketId, approvalId: null, subscriptionId, planCode}`: the same request replays, and the same
+    ticket and subscription with another plan is `409` from the key. One ticket can change two
+    subscriptions (two keys).
+  - In one transaction: lock the subscription alone (`FOR UPDATE`), read its plan by id, apply the
+    same `409` checks as step 4, and take the direction from support-core's prices.
+  - `UPGRADE`: `409` ("An upgrade needs an approval."); the whole transaction rolls back, key row
+    included.
+  - `DOWNGRADE` or `SAME_PRICE`: a `plan_change` row is `SCHEDULED` for `current_period_end` with
+    `approval_id = null`, no order, and the subscription keeps its plan.
+  - Response `201` as above with `approvalId: null`; a replay returns the stored body with
+    `Idempotent-Replayed: true`.
 - Follow-up: nothing applies `SCHEDULED` changes at `current_period_end` yet (renewal job).
 - Follow-up: `get_subscription` does not show a scheduled change yet.
 - Follow-up: a `TRIALING` subscription can be upgraded and is charged the prorated difference; the
   policy does not cover trials.
 - Follow-up: an upgrade charge is a plain `PAID` order linked from `plan_change.order_id`; orders
   have no type column.
+
+### Read a plan (`GET /api/v1/plans/{code}`, support-core)
+
+Returns `200` `{code, name, priceCents, currency, billingInterval}` for one plan, so the agent can
+tell a downgrade from an upgrade before choosing a route. support-core still decides the direction
+itself when the change is carried out.
+
+- Unknown code: `404` problem+json.
+- Plans are not customer data, so nothing is scoped to the session customer. The path stays behind
+  the session filter: no or a wrong `X-Service-Key` is `401` (and, as on every `/api/**` path, an
+  `X-Customer-Id` is required). Odd spellings of the path are `400` from the strict-path filter.
+- Not a model tool: agent-service calls it from code during `decide`.
 
 ### Pause and resume (agent side)
 

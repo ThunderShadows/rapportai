@@ -15,9 +15,9 @@ import org.springframework.web.bind.annotation.RestController;
 import jakarta.validation.Valid;
 
 /**
- * POST /api/v1/me/plan-changes carries out an approved plan change. The customer comes from the
- * session; the approval must be this customer's and this ticket's, APPROVED, unexpired, and match the
- * body exactly.
+ * POST /api/v1/me/plan-changes carries out a plan change. The customer comes from the session. With an
+ * approvalId, the approval must be this customer's and this ticket's, APPROVED, unexpired, and match the
+ * body exactly. Without one, only a downgrade or same-price change is scheduled; an upgrade is 409.
  */
 @RestController
 @RequestMapping("/api/v1/me")
