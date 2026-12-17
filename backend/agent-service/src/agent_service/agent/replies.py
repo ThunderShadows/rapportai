@@ -21,8 +21,10 @@ def refund_reply(refund: Refund, currency: str) -> str:
 
 
 def plan_change_reply(change: PlanChange, currency: str) -> str:
+    # A response stored before support-core returned plan names is replayed without one.
+    plan = change.to_plan_name or change.to_plan_code
     if change.status == "APPLIED":
-        reply = f"Your plan is now {change.to_plan_code}."
+        reply = f"Your plan is now {plan}."
         if change.proration_cents > 0:
             reply += (
                 f" We charged {cents_text(change.proration_cents)} {currency}"
@@ -31,4 +33,4 @@ def plan_change_reply(change: PlanChange, currency: str) -> str:
         return reply
     day = change.effective_at.astimezone(UTC)
     when = f"{day.day} {_MONTHS[day.month - 1]} {day.year}"
-    return f"Your plan will change to {change.to_plan_code} on {when}."
+    return f"Your plan will change to {plan} on {when}."
