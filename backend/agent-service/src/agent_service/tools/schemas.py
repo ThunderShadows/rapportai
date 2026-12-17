@@ -171,6 +171,7 @@ class PlanChange(ApiModel):
     subscription_id: UUID
     from_plan_code: str
     to_plan_code: str
+    to_plan_name: str | None = Field(default=None, min_length=1)  # absent in older stored responses
     direction: Literal["UPGRADE", "DOWNGRADE", "SAME_PRICE"]
     status: Literal["APPLIED", "SCHEDULED"]
     effective_at: AwareDatetime

@@ -26,6 +26,7 @@ REFUND_ID = UUID("00000000-0000-4000-8000-000000000b01")
 PLAN_CHANGE_ID = UUID("00000000-0000-4000-8000-000000000c01")
 CHARGE_ORDER_ID = UUID("00000000-0000-4000-8000-000000000c02")
 OTHER = "00000000-0000-4000-8000-00000000dead"
+PLAN_NAMES = {"team-monthly": "Team", "basic-monthly": "Basic"}  # as support-core's plan table
 TEAM = plan_change("team-monthly")
 BASIC = plan_change("basic-monthly")
 
@@ -39,6 +40,7 @@ class ActCore(FakeCore):
         self.replayed = False
         self.crash_once = False  # the write commits, then the process dies before saving
         self.override: dict[str, Any] = {}
+        self.omit: set[str] = set()  # fields a response stored by an older support-core lacks
         self.plan_status = "APPLIED"
         self.direction = "UPGRADE"
         self.proration = 2500
@@ -59,7 +61,8 @@ class ActCore(FakeCore):
             self.crash_once = False
             self.replayed = True  # the next identical request is a replay of this one
             raise RuntimeError("the process died after support-core committed the write")
-        return httpx.Response(201, json={**data, **self.override}, headers=headers)
+        data = {k: v for k, v in {**data, **self.override}.items() if k not in self.omit}
+        return httpx.Response(201, json=data, headers=headers)
 
     def _refund(self, body: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -81,6 +84,7 @@ class ActCore(FakeCore):
             "subscriptionId": body["subscriptionId"],
             "fromPlanCode": "pro-monthly",
             "toPlanCode": body["planCode"],
+            "toPlanName": PLAN_NAMES[body["planCode"]],
             "direction": self.direction,
             "status": self.plan_status,
             "effectiveAt": "2026-12-16T10:00:00Z" if applied else "2027-01-31T00:00:00Z",
@@ -144,8 +148,7 @@ def test_approved_refund_posts_exactly_the_approved_params_once() -> None:
             "UPGRADE",
             2500,
             f"act:change_plan:applied({PLAN_CHANGE_ID})",
-            "Your plan is now team-monthly. "
-            "We charged 25.00 USD for the rest of this billing period.",
+            "Your plan is now Team. We charged 25.00 USD for the rest of this billing period.",
         ),
         (
             TEAM,
@@ -153,7 +156,7 @@ def test_approved_refund_posts_exactly_the_approved_params_once() -> None:
             "UPGRADE",
             0,
             f"act:change_plan:applied({PLAN_CHANGE_ID})",
-            "Your plan is now team-monthly.",
+            "Your plan is now Team.",
         ),
         (
             BASIC,
@@ -161,7 +164,7 @@ def test_approved_refund_posts_exactly_the_approved_params_once() -> None:
             "DOWNGRADE",
             0,
             f"act:change_plan:scheduled({PLAN_CHANGE_ID})",
-            "Your plan will change to basic-monthly on 31 Jan 2027.",
+            "Your plan will change to Basic on 31 Jan 2027.",
         ),
     ],
 )
@@ -213,6 +216,32 @@ def test_replayed_write_is_traced_and_counts_as_success(
     assert entry in result.trace
     assert result.handoff_reason is None
     assert core.handoff_reasons() == []
+
+
+def test_replay_of_a_response_without_a_plan_name_names_the_plan_by_its_code() -> None:
+    # A response stored before support-core returned toPlanName is replayed byte for byte.
+    core = ActCore()
+    core.replayed = True
+    core.omit = {"toPlanName"}
+
+    result, _ = approve_and_resume(core, TEAM)
+
+    assert result.outcome == "approved"
+    assert f"act:change_plan:applied({PLAN_CHANGE_ID}):replayed" in result.trace
+    assert result.answer == (
+        "Your plan is now team-monthly. We charged 25.00 USD for the rest of this billing period."
+    )
+
+
+def test_blank_plan_name_hands_off_as_backend_error() -> None:
+    core = ActCore()
+    core.override = {"toPlanName": ""}
+
+    result, _ = approve_and_resume(core, TEAM)
+
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == "tool_backend_error"
+    assert "act:failed(backend_error)" in result.trace
 
 
 # --- 4. 409 hands off ---

@@ -292,8 +292,10 @@ subscription id).
 - Every `404` and `409` rolls back the whole transaction: no plan change, no order, no key row, the
   subscription and the approval unchanged. Nothing on this path uses `noRollbackFor`.
 - Response `201` `{planChangeId, ticketId, approvalId, subscriptionId, fromPlanCode, toPlanCode,
-  direction, status, effectiveAt, prorationCents, orderId, createdAt}`; a replay returns the stored
-  body with `Idempotent-Replayed: true`, even after time has moved on.
+  toPlanName, direction, status, effectiveAt, prorationCents, orderId, createdAt}`; `toPlanName` is
+  the target plan's `name` when the change was carried out. A replay returns the stored body with
+  `Idempotent-Replayed: true`, even after time has moved on, so a response stored before
+  `toPlanName` was added is replayed without it.
 - Schema (V12): `plan_change` with `UNIQUE (approval_id)`, at most one `SCHEDULED` change per
   subscription (partial unique index), only an `UPGRADE` can be `APPLIED`, a `SCHEDULED` row has no
   charge, and the subscription, order, ticket and approval are all tied to the same customer by
@@ -342,8 +344,9 @@ Nothing else is written until a person decides and `resume_ticket` reads that de
        never from the model: "Your refund of 49.00 USD has been issued."; "Your plan is now
        <plan>. We charged 25.00 USD for the rest of this billing period." (the second sentence
        only when something was charged); "Your plan will change to <plan> on 31 Jan 2027."
-       Amounts are formatted from integer cents. The plan is named by its code until
-       support-core returns plan names.
+       Amounts are formatted from integer cents. The plan is named by `toPlanName`; a replayed
+       response stored before support-core returned plan names has none, and the reply uses the
+       plan code instead. A blank `toPlanName` is `tool_backend_error`.
     - Any failure, a `409` included, hands off with the matching reason (`tool_conflict`,
       `tool_not_found`, `tool_invalid_input`, `tool_backend_error`). A timeout or `5xx` is not
       retried: the write may have committed, so the person handling the handoff checks the

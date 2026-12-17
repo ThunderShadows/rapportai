@@ -47,7 +47,7 @@ public class PlanChangeWriteService {
 	record PlanChangeIdentity(String ticketId, UUID approvalId, UUID subscriptionId, String planCode) {
 	}
 
-	private record PlanRow(UUID id, String code, long priceCents, String currency, String interval) {
+	private record PlanRow(UUID id, String code, String name, long priceCents, String currency, String interval) {
 	}
 
 	private record LockedApproval(String ticketId, String status, boolean expired, byte[] hash) {
@@ -129,7 +129,7 @@ public class PlanChangeWriteService {
 			.query((rs, row) -> new LockedSubscription(rs.getString(1),
 					rs.getObject(2, OffsetDateTime.class).toInstant(), rs.getObject(3, UUID.class)))
 			.single();
-		var current = jdbc.sql("SELECT id, code, price_cents, currency, billing_interval FROM plan WHERE id = :id")
+		var current = jdbc.sql("SELECT id, code, name, price_cents, currency, billing_interval FROM plan WHERE id = :id")
 			.param("id", subscription.planId())
 			.query(PlanChangeWriteService::planRow)
 			.single();
@@ -206,7 +206,7 @@ public class PlanChangeWriteService {
 			.param("ticket", change.ticketId())
 			.param("approval", change.approvalId())
 			.query((rs, row) -> new PlanChangeResponse(rs.getObject(1, UUID.class), change.ticketId(),
-					change.approvalId(), change.subscriptionId(), current.code(), target.code(), direction,
+					change.approvalId(), change.subscriptionId(), current.code(), target.code(), target.name(), direction,
 					finalStatus, effective, charged, order, rs.getObject(2, OffsetDateTime.class).toInstant()))
 			.single();
 		int executed = jdbc.sql("UPDATE approval SET status = 'EXECUTED' WHERE id = :id AND status = 'APPROVED'")
@@ -219,7 +219,7 @@ public class PlanChangeWriteService {
 	}
 
 	private PlanRow plan(String code) {
-		return jdbc.sql("SELECT id, code, price_cents, currency, billing_interval FROM plan WHERE code = :code")
+		return jdbc.sql("SELECT id, code, name, price_cents, currency, billing_interval FROM plan WHERE code = :code")
 			.param("code", code)
 			.query(PlanChangeWriteService::planRow)
 			.optional()
@@ -227,8 +227,8 @@ public class PlanChangeWriteService {
 	}
 
 	private static PlanRow planRow(java.sql.ResultSet rs, int row) throws java.sql.SQLException {
-		return new PlanRow(rs.getObject(1, UUID.class), rs.getString(2), rs.getLong(3), rs.getString(4),
-				rs.getString(5));
+		return new PlanRow(rs.getObject(1, UUID.class), rs.getString(2), rs.getString(3), rs.getLong(4),
+				rs.getString(5), rs.getString(6));
 	}
 
 	private void requireOwned(String sql, Object id, UUID customerId, String notFound) {

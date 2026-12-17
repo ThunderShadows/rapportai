@@ -122,13 +122,13 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 		var run = UUID.randomUUID();
 		customer = customers.save(new Customer("a-" + run + "@example.com", "Customer A"));
 		other = customers.save(new Customer("b-" + run + "@example.com", "Customer B"));
-		basic = plan("basic-" + run, 900, "USD", BillingInterval.MONTH).getCode();
-		proPlan = plan("pro-" + run, 4900, "USD", BillingInterval.MONTH);
+		basic = plan("basic-" + run, "Basic", 900, "USD", BillingInterval.MONTH).getCode();
+		proPlan = plan("pro-" + run, "Pro", 4900, "USD", BillingInterval.MONTH);
 		pro = proPlan.getCode();
-		proPlus = plan("pro-plus-" + run, 4900, "USD", BillingInterval.MONTH).getCode();
-		team = plan("team-" + run, 9900, "USD", BillingInterval.MONTH).getCode();
-		teamEur = plan("team-eur-" + run, 9900, "EUR", BillingInterval.MONTH).getCode();
-		teamYearly = plan("team-yearly-" + run, 99000, "USD", BillingInterval.YEAR).getCode();
+		proPlus = plan("pro-plus-" + run, "Pro Plus", 4900, "USD", BillingInterval.MONTH).getCode();
+		team = plan("team-" + run, "Team", 9900, "USD", BillingInterval.MONTH).getCode();
+		teamEur = plan("team-eur-" + run, "Team EUR", 9900, "EUR", BillingInterval.MONTH).getCode();
+		teamYearly = plan("team-yearly-" + run, "Team Yearly", 99000, "USD", BillingInterval.YEAR).getCode();
 		subscription = newSubscription(customer, Subscription.Status.ACTIVE);
 		ticket = newTicket(customer);
 		clock.set(HALFWAY);
@@ -150,6 +150,7 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 		assertThat(JsonPath.<String>read(response.body(), "$.subscriptionId")).isEqualTo(subscription);
 		assertThat(JsonPath.<String>read(response.body(), "$.fromPlanCode")).isEqualTo(pro);
 		assertThat(JsonPath.<String>read(response.body(), "$.toPlanCode")).isEqualTo(team);
+		assertThat(JsonPath.<String>read(response.body(), "$.toPlanName")).isEqualTo("Team");
 		assertThat(JsonPath.<String>read(response.body(), "$.direction")).isEqualTo("UPGRADE");
 		assertThat(JsonPath.<String>read(response.body(), "$.status")).isEqualTo("APPLIED");
 		assertThat(Instant.parse(JsonPath.read(response.body(), "$.effectiveAt"))).isEqualTo(HALFWAY);
@@ -208,6 +209,8 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 		assertThat(response.statusCode()).isEqualTo(201);
 		assertThat(JsonPath.<String>read(response.body(), "$.direction"))
 			.isEqualTo(kind.equals("downgrade") ? "DOWNGRADE" : "SAME_PRICE");
+		assertThat(JsonPath.<String>read(response.body(), "$.toPlanName"))
+			.isEqualTo(kind.equals("downgrade") ? "Basic" : "Pro Plus");
 		assertThat(JsonPath.<String>read(response.body(), "$.status")).isEqualTo("SCHEDULED");
 		assertThat(Instant.parse(JsonPath.read(response.body(), "$.effectiveAt"))).isEqualTo(PERIOD_END);
 		assertThat(JsonPath.<Integer>read(response.body(), "$.prorationCents")).isZero();
@@ -229,6 +232,7 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 		assertThat(second.statusCode()).isEqualTo(201);
 		assertThat(second.headers().firstValue("Idempotent-Replayed")).contains("true");
 		assertThat(second.body()).isEqualTo(first.body());
+		assertThat(JsonPath.<String>read(second.body(), "$.toPlanName")).isEqualTo("Team");
 		assertThat(planChanges(subscription)).isEqualTo(1);
 		assertThat(ordersFor(subscription)).isEqualTo(1);
 	}
@@ -642,8 +646,8 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 
 	// --- helpers ---
 
-	private Plan plan(String code, long cents, String currency, BillingInterval interval) {
-		return plans.save(new Plan(code, code, cents, currency, interval));
+	private Plan plan(String code, String name, long cents, String currency, BillingInterval interval) {
+		return plans.save(new Plan(code, name, cents, currency, interval));
 	}
 
 	private String newSubscription(Customer owner, Subscription.Status status) {
