@@ -105,6 +105,10 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 
 	private String proPlus; // 4900 USD monthly, same price as pro
 
+	private String basicEur; // cheaper than pro, but in EUR
+
+	private String basicYearly; // cheaper than pro, but billed yearly
+
 	private String team; // 9900 USD monthly
 
 	private String teamEur; // 9900 EUR monthly
@@ -129,6 +133,8 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 		team = plan("team-" + run, "Team", 9900, "USD", BillingInterval.MONTH).getCode();
 		teamEur = plan("team-eur-" + run, "Team EUR", 9900, "EUR", BillingInterval.MONTH).getCode();
 		teamYearly = plan("team-yearly-" + run, "Team Yearly", 99000, "USD", BillingInterval.YEAR).getCode();
+		basicEur = plan("basic-eur-" + run, "Basic EUR", 900, "EUR", BillingInterval.MONTH).getCode();
+		basicYearly = plan("basic-yearly-" + run, "Basic Yearly", 900, "USD", BillingInterval.YEAR).getCode();
 		subscription = newSubscription(customer, Subscription.Status.ACTIVE);
 		ticket = newTicket(customer);
 		clock.set(HALFWAY);
@@ -466,6 +472,214 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 		assertThat(keyRows(approval)).isZero();
 	}
 
+	// --- no approval: a downgrade or same-price change is scheduled without one (6b) ---
+
+	@ParameterizedTest
+	@ValueSource(strings = { "downgrade", "samePrice" })
+	void withoutAnApprovalADowngradeOrSamePriceChangeIsScheduled(String kind) throws Exception {
+		var target = kind.equals("downgrade") ? basic : proPlus;
+
+		var response = changeWithoutApproval(ticket, subscription, target);
+
+		assertThat(response.statusCode()).isEqualTo(201);
+		assertThat(response.headers().firstValue("Idempotent-Replayed")).isEmpty();
+		assertThat(JsonPath.<String>read(response.body(), "$.ticketId")).isEqualTo(ticket);
+		assertThat(JsonPath.<Object>read(response.body(), "$.approvalId")).isNull();
+		assertThat(JsonPath.<String>read(response.body(), "$.subscriptionId")).isEqualTo(subscription);
+		assertThat(JsonPath.<String>read(response.body(), "$.toPlanCode")).isEqualTo(target);
+		assertThat(JsonPath.<String>read(response.body(), "$.direction"))
+			.isEqualTo(kind.equals("downgrade") ? "DOWNGRADE" : "SAME_PRICE");
+		assertThat(JsonPath.<String>read(response.body(), "$.status")).isEqualTo("SCHEDULED");
+		assertThat(Instant.parse(JsonPath.read(response.body(), "$.effectiveAt"))).isEqualTo(PERIOD_END);
+		assertThat(JsonPath.<Integer>read(response.body(), "$.prorationCents")).isZero();
+		assertThat(JsonPath.<Object>read(response.body(), "$.orderId")).isNull();
+		assertThat(planChanges(subscription)).isEqualTo(1);
+		assertThat(jdbc.sql("SELECT count(*) FROM plan_change WHERE subscription_id = :s AND approval_id IS NULL")
+			.param("s", UUID.fromString(subscription))
+			.query(Integer.class)
+			.single()).isEqualTo(1);
+		assertThat(ordersFor(subscription)).isZero();
+		assertThat(subscriptionPlan(subscription)).isEqualTo(pro);
+		assertThat(keyRows(subscription)).isEqualTo(1); // key: ticket + change_plan + subscription id
+	}
+
+	@Test
+	void anExplicitNullApprovalIdIsTheSameAsLeavingItOut() throws Exception {
+		var json = "{\"ticketId\":\"" + ticket + "\",\"approvalId\":null,\"subscriptionId\":\"" + subscription
+				+ "\",\"planCode\":\"" + basic + "\"}";
+
+		var explicit = post(customer, json);
+		var omitted = changeWithoutApproval(ticket, subscription, basic);
+
+		assertThat(explicit.statusCode()).isEqualTo(201);
+		assertThat(omitted.statusCode()).isEqualTo(201);
+		assertThat(omitted.headers().firstValue("Idempotent-Replayed")).contains("true"); // the same request
+		assertThat(omitted.body()).isEqualTo(explicit.body());
+		assertThat(planChanges(subscription)).isEqualTo(1);
+	}
+
+	@Test
+	void withoutAnApprovalAnUpgradeIs409AndStoresNothing() throws Exception {
+		var response = changeWithoutApproval(ticket, subscription, team);
+
+		assertThat(response.statusCode()).isEqualTo(409);
+		assertThat(planChanges(subscription)).isZero();
+		assertThat(ordersFor(subscription)).isZero();
+		assertThat(subscriptionPlan(subscription)).isEqualTo(pro);
+		assertThat(keyRows(subscription)).isZero();
+	}
+
+	@Test
+	void withoutAnApprovalTheSameRequestTwiceChangesOnceAndReplays() throws Exception {
+		var first = changeWithoutApproval(ticket, subscription, basic);
+		var second = changeWithoutApproval(ticket, subscription, basic);
+
+		assertThat(second.statusCode()).isEqualTo(201);
+		assertThat(second.headers().firstValue("Idempotent-Replayed")).contains("true");
+		assertThat(second.body()).isEqualTo(first.body());
+		assertThat(planChanges(subscription)).isEqualTo(1);
+	}
+
+	@Test
+	void withoutAnApprovalConcurrentDuplicatesChangeExactlyOnce() throws Exception {
+		var statuses = race(8, () -> changeWithoutApproval(ticket, subscription, basic));
+
+		assertThat(statuses).containsOnly(201);
+		assertThat(planChanges(subscription)).isEqualTo(1);
+		assertThat(keyRows(subscription)).isEqualTo(1);
+	}
+
+	@Test
+	void withoutAnApprovalTheSameTicketAndSubscriptionWithAnotherPlanIsRefusedByTheKey() throws Exception {
+		assertThat(changeWithoutApproval(ticket, subscription, basic).statusCode()).isEqualTo(201);
+
+		var response = changeWithoutApproval(ticket, subscription, proPlus);
+
+		assertThat(response.statusCode()).isEqualTo(409);
+		assertThat(response.body()).contains("Idempotency key reused");
+		assertThat(planChanges(subscription)).isEqualTo(1);
+		assertThat(keyRows(subscription)).isEqualTo(1);
+	}
+
+	/** The key is ticket + change_plan + subscription id: one ticket can change two subscriptions. */
+	@Test
+	void withoutAnApprovalOneTicketCanChangeTwoSubscriptions() throws Exception {
+		var secondSubscription = newSubscription(customer, Subscription.Status.ACTIVE);
+
+		var first = changeWithoutApproval(ticket, subscription, basic);
+		var second = changeWithoutApproval(ticket, secondSubscription, proPlus);
+
+		assertThat(first.statusCode()).isEqualTo(201);
+		assertThat(second.statusCode()).isEqualTo(201);
+		assertThat(second.headers().firstValue("Idempotent-Replayed")).isEmpty();
+		assertThat(planChanges(subscription)).isEqualTo(1);
+		assertThat(planChanges(secondSubscription)).isEqualTo(1);
+		assertThat(keyRows(subscription)).isEqualTo(1);
+		assertThat(keyRows(secondSubscription)).isEqualTo(1);
+	}
+
+	@Test
+	void withoutAnApprovalASubscriptionWithAScheduledChangeIs409() throws Exception {
+		assertThat(changeWithoutApproval(ticket, subscription, basic).statusCode()).isEqualTo(201);
+		var secondTicket = newTicket(customer);
+
+		var response = changeWithoutApproval(secondTicket, subscription, proPlus);
+
+		assertThat(response.statusCode()).isEqualTo(409);
+		assertThat(planChanges(subscription)).isEqualTo(1);
+		assertThat(keyRows(subscription)).isEqualTo(1); // the second ticket's key rolled back
+	}
+
+	/**
+	 * The test holds the subscription lock and moves it to basic without committing. The request to
+	 * move to basic must wait, then see basic and refuse (already on that plan). Without FOR UPDATE it
+	 * reads pro and schedules a downgrade.
+	 */
+	@Test
+	void withoutAnApprovalTheChangeWaitsForTheSubscriptionLockAndSeesTheCommittedPlan() throws Exception {
+		try (var holder = dataSource.getConnection()) {
+			holder.setAutoCommit(false);
+			try (var lock = holder.prepareStatement("SELECT 1 FROM subscription WHERE id = ? FOR UPDATE");
+					var move = holder.prepareStatement(
+							"UPDATE subscription SET plan_id = (SELECT id FROM plan WHERE code = ?) WHERE id = ?")) {
+				lock.setObject(1, UUID.fromString(subscription));
+				lock.executeQuery().close();
+				move.setString(1, basic);
+				move.setObject(2, UUID.fromString(subscription));
+				move.executeUpdate();
+			}
+			ExecutorService pool = Executors.newSingleThreadExecutor();
+			try {
+				var pending = pool.submit(() -> changeWithoutApproval(ticket, subscription, basic));
+				awaitBlockedOnALock();
+				holder.commit();
+
+				assertThat(pending.get().statusCode()).isEqualTo(409);
+			}
+			finally {
+				pool.shutdownNow();
+			}
+		}
+		assertThat(planChanges(subscription)).isZero();
+		assertThat(keyRows(subscription)).isZero();
+	}
+
+	@Test
+	void withoutAnApprovalAnotherCustomersTicketIs404() throws Exception {
+		var response = changeWithoutApprovalAs(other, ticket, subscription, basic);
+
+		assertThat(response.statusCode()).isEqualTo(404);
+		assertThat(planChanges(subscription)).isZero();
+		assertThat(keyRows(subscription)).isZero();
+	}
+
+	@Test
+	void withoutAnApprovalAnotherCustomersSubscriptionIs404() throws Exception {
+		var theirSubscription = newSubscription(other, Subscription.Status.ACTIVE);
+
+		var response = changeWithoutApproval(ticket, theirSubscription, basic);
+
+		assertThat(response.statusCode()).isEqualTo(404);
+		assertThat(planChanges(theirSubscription)).isZero();
+		assertThat(subscriptionPlan(theirSubscription)).isEqualTo(pro);
+		assertThat(keyRows(theirSubscription)).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "CANCELED", "PAST_DUE" })
+	void withoutAnApprovalASubscriptionThatCannotChangeIs409(String status) throws Exception {
+		jdbc.sql("UPDATE subscription SET status = :s WHERE id = :id")
+			.param("s", status)
+			.param("id", UUID.fromString(subscription))
+			.update();
+
+		var response = changeWithoutApproval(ticket, subscription, basic);
+
+		assertThat(response.statusCode()).isEqualTo(409);
+		assertThat(planChanges(subscription)).isZero();
+		assertThat(keyRows(subscription)).isZero();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "currency", "interval", "periodEnded" })
+	void withoutAnApprovalAPlanOrPeriodThatDoesNotLineUpIs409(String kind) throws Exception {
+		var target = switch (kind) {
+			case "currency" -> basicEur;
+			case "interval" -> basicYearly;
+			default -> basic;
+		};
+		if (kind.equals("periodEnded")) {
+			clock.set(PERIOD_END);
+		}
+
+		var response = changeWithoutApproval(ticket, subscription, target);
+
+		assertThat(response.statusCode()).isEqualTo(409);
+		assertThat(planChanges(subscription)).isZero();
+		assertThat(subscriptionPlan(subscription)).isEqualTo(pro);
+		assertThat(keyRows(subscription)).isZero();
+	}
+
 	// --- tenant boundary: missing and another customer's look the same ---
 
 	@Test
@@ -545,13 +759,11 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 	// --- shape: 422, nothing stored ---
 
 	@ParameterizedTest
-	@ValueSource(strings = { "noApproval", "noSubscription", "noPlan", "blankPlan", "longPlan", "unknownPlan",
+	@ValueSource(strings = { "noSubscription", "noPlan", "blankPlan", "longPlan", "unknownPlan",
 			"planNotAString" })
 	void invalidBodyIs422(String variant) throws Exception {
 		var approval = approved(ticket, subscription, team);
 		var json = switch (variant) {
-			case "noApproval" -> "{\"ticketId\":\"" + ticket + "\",\"subscriptionId\":\"" + subscription
-					+ "\",\"planCode\":\"" + team + "\"}";
 			case "noSubscription" -> "{\"ticketId\":\"" + ticket + "\",\"approvalId\":\"" + approval
 					+ "\",\"planCode\":\"" + team + "\"}";
 			case "noPlan" -> "{\"ticketId\":\"" + ticket + "\",\"approvalId\":\"" + approval
@@ -722,6 +934,18 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 		return post(as, body(ticketId, approvalId, subscriptionId, planCode));
 	}
 
+	private HttpResponse<String> changeWithoutApproval(String ticketId, String subscriptionId, String planCode)
+			throws Exception {
+		return changeWithoutApprovalAs(customer, ticketId, subscriptionId, planCode);
+	}
+
+	/** No approvalId at all: the no-approval path for a downgrade or same-price change. */
+	private HttpResponse<String> changeWithoutApprovalAs(Customer as, String ticketId, String subscriptionId,
+			String planCode) throws Exception {
+		return post(as, "{\"ticketId\":\"" + ticketId + "\",\"subscriptionId\":\"" + subscriptionId
+				+ "\",\"planCode\":\"" + planCode + "\"}");
+	}
+
 	private static String body(String ticketId, String approvalId, String subscriptionId, String planCode) {
 		return "{\"ticketId\":\"" + ticketId + "\",\"approvalId\":\"" + approvalId + "\",\"subscriptionId\":\""
 				+ subscriptionId + "\",\"planCode\":\"" + planCode + "\"}";
@@ -849,6 +1073,7 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 			.single();
 	}
 
+	/** Key rows whose target is this id: an approval id, or a subscription id on the no-approval path. */
 	private int keyRows(String approvalId) {
 		return jdbc.sql("SELECT count(*) FROM idempotency_keys WHERE action = 'change_plan' AND target_id = :a")
 			.param("a", approvalId)

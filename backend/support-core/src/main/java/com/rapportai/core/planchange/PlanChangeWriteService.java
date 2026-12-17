@@ -83,20 +83,31 @@ public class PlanChangeWriteService {
 	public IdempotentResult change(UUID customerId, PlanChangeRequest request) {
 		// Shape (422), then ownership (404), then the key: nothing is stored for a bad request.
 		String planCode = ApprovalParams.planCode(request.planCode());
-		var target = plan(planCode);
+		var plan = plan(planCode);
 		requireOwned("SELECT EXISTS (SELECT 1 FROM ticket WHERE id = :id AND customer_id = :customer)",
 				request.ticketId(), customerId, "Ticket not found.");
 		requireOwned("SELECT EXISTS (SELECT 1 FROM subscription WHERE id = :id AND customer_id = :customer)",
 				request.subscriptionId(), customerId, "Subscription not found.");
 
-		var key = new IdempotencyKey(customerId, request.ticketId(), WriteAction.CHANGE_PLAN,
-				request.approvalId().toString());
+		// With an approval, one approval is one change. Without one (a downgrade or same-price change),
+		// the key is the ticket and the subscription; the hash still covers approvalId (null).
+		var target = request.approvalId() != null ? request.approvalId().toString()
+				: request.subscriptionId().toString();
+		var key = new IdempotencyKey(customerId, request.ticketId(), WriteAction.CHANGE_PLAN, target);
 		var identity = new PlanChangeIdentity(request.ticketId(), request.approvalId(), request.subscriptionId(),
 				planCode);
-		return idempotency.execute(key, identity, () -> carryOut(customerId, identity, target));
+		return idempotency.execute(key, identity, () -> carryOut(customerId, identity, plan));
 	}
 
 	private StoredResponse carryOut(UUID customerId, PlanChangeIdentity change, PlanRow target) {
+		if (change.approvalId() != null) {
+			requireApproved(customerId, change);
+		}
+		return applyOrSchedule(customerId, change, target);
+	}
+
+	/** Steps 1 and 2 of the approval path: locked, approved, unexpired, and exactly what was approved. */
+	private void requireApproved(UUID customerId, PlanChangeIdentity change) {
 		// 1. Lock the approval. Another customer's, another ticket's, or not a plan change: 404.
 		var approval = jdbc.sql("""
 				SELECT ticket_id, status, expires_at <= now(), request_hash FROM approval
@@ -117,7 +128,9 @@ public class PlanChangeWriteService {
 		if (!MessageDigest.isEqual(approval.hash(), expected)) {
 			throw new ConflictException("The plan change does not match what was approved.");
 		}
+	}
 
+	private StoredResponse applyOrSchedule(UUID customerId, PlanChangeIdentity change, PlanRow target) {
 		// 3. Lock the subscription on its own, then read its plan by id. A join under FOR UPDATE would,
 		// after waiting, re-check the new plan_id against the old plan row and silently return no row.
 		var subscription = jdbc.sql("""
@@ -158,6 +171,9 @@ public class PlanChangeWriteService {
 		// 4. Direction from support-core's own prices, then the side effects.
 		String direction = target.priceCents() > current.priceCents() ? "UPGRADE"
 				: target.priceCents() < current.priceCents() ? "DOWNGRADE" : "SAME_PRICE";
+		if (change.approvalId() == null && direction.equals("UPGRADE")) {
+			throw new ConflictException("An upgrade needs an approval."); // rolls back the key row too
+		}
 		long proration = 0;
 		UUID orderId = null;
 		Instant effectiveAt = subscription.periodEnd();
@@ -209,11 +225,14 @@ public class PlanChangeWriteService {
 					change.approvalId(), change.subscriptionId(), current.code(), target.code(), target.name(), direction,
 					finalStatus, effective, charged, order, rs.getObject(2, OffsetDateTime.class).toInstant()))
 			.single();
-		int executed = jdbc.sql("UPDATE approval SET status = 'EXECUTED' WHERE id = :id AND status = 'APPROVED'")
-			.param("id", change.approvalId())
-			.update();
-		if (executed != 1) {
-			throw new IllegalStateException("The locked approval changed"); // unreachable; rolls back
+		if (change.approvalId() != null) {
+			int executed = jdbc
+				.sql("UPDATE approval SET status = 'EXECUTED' WHERE id = :id AND status = 'APPROVED'")
+				.param("id", change.approvalId())
+				.update();
+			if (executed != 1) {
+				throw new IllegalStateException("The locked approval changed"); // unreachable; rolls back
+			}
 		}
 		return new StoredResponse(201, mapper.writeValueAsString(created));
 	}
