@@ -5,6 +5,7 @@ The customer comes from the TicketContext, never from the model.
 
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import quote
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
@@ -19,6 +20,7 @@ from agent_service.tools.schemas import (
     GetSubscriptionsInput,
     KbHit,
     Order,
+    Plan,
     SearchKbInput,
     Subscription,
 )
@@ -61,6 +63,18 @@ class ReadTools:
         parsed = _parse_args(SearchKbInput, args)
         params: dict[str, str | int] = {"q": parsed.query, "k": KB_TOP_K}
         return _parse_list(KbHit, self._get("/api/v1/kb/search", params))
+
+    def get_plan(self, code: str) -> Plan:
+        """Read one plan from the catalog. Code calls it in decide; it is not a model tool.
+
+        The code comes from the model's draft, so it is sent as one opaque path segment: every
+        reserved character is percent-encoded, dots included, so `..` or `a/b` cannot reach
+        another route (support-core refuses an encoded path with 400).
+        """
+        if not code.strip():
+            raise ToolError("invalid_input", "blank plan code")
+        segment = quote(code, safe="").replace(".", "%2E")
+        return _parse_response(Plan, self._get(f"/api/v1/plans/{segment}"))
 
     def get_approval(self, approval_id: UUID) -> Approval:
         """Read a decision. Code calls it on resume; it is not a model tool."""

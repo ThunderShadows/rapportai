@@ -82,15 +82,15 @@ class WriteTools:
         return WriteResult(refund, result.replayed)
 
     def change_plan(
-        self, approval_id: UUID, subscription_id: str, plan_code: str
+        self, approval_id: UUID | None, subscription_id: str, plan_code: str
     ) -> WriteResult[PlanChange]:
-        """Carry out an APPROVED plan change. The body must be exactly what was approved."""
-        body = {
-            "ticketId": self._context.ticket_id,
-            "approvalId": str(approval_id),
-            "subscriptionId": subscription_id,
-            "planCode": plan_code,
-        }
+        """Carry out a plan change. With an approval id, the body must be exactly what was
+        approved. Without one (a downgrade or same price), the body has no approvalId at all and
+        support-core refuses an upgrade."""
+        body: dict[str, str] = {"ticketId": self._context.ticket_id}
+        if approval_id is not None:
+            body["approvalId"] = str(approval_id)
+        body |= {"subscriptionId": subscription_id, "planCode": plan_code}
         result = self._client.post_json(PLAN_CHANGES_PATH, self._context.customer_id, body)
         change = _parse_response(PlanChange, result.body)
         asked = (self._context.ticket_id, approval_id, subscription_id, plan_code)

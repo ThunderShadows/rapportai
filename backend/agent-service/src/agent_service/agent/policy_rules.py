@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from agent_service.agent.llm import RecommendedAction
-from agent_service.tools import Order, Subscription
+from agent_service.tools import Order, Plan, Subscription
 
 REFUND_POLICY = "refund-policy"
 DUPLICATE_POLICY = "duplicate-charge-policy"
@@ -20,13 +20,16 @@ DUPLICATE_WINDOW_HOURS = 24  # duplicate-charge-policy: "within 24 hours of the 
 
 @dataclass(frozen=True)
 class Decision:
-    """Either a person must approve the action, or the ticket is handed off with a reason."""
+    """A person must approve the action, it may go ahead without one (automatic), or the ticket
+    is handed off with a reason."""
 
     needs_approval: bool
     handoff_reason: str | None = None
+    automatic: bool = False
 
 
 APPROVAL = Decision(needs_approval=True)
+AUTOMATIC = Decision(needs_approval=False, automatic=True)
 
 
 def _handoff(reason: str) -> Decision:
@@ -67,11 +70,21 @@ def _is_duplicate(target: Order, orders: list[Order]) -> bool:
     )
 
 
-def check_plan_change(action: RecommendedAction, subscription: Subscription) -> Decision:
-    """Every allowed plan change needs approval for now. Whether it is a downgrade (automatic)
-    is decided by support-core from its own plan prices, and so is an unknown plan code."""
-    if action.plan_code is None:
+def check_plan_change(
+    action: RecommendedAction, subscription: Subscription, target: Plan | None
+) -> Decision:
+    """A cheaper or same-price plan is automatic (the plan-change policy); a more expensive one
+    needs approval. `target` is the plan read from support-core, None only without a plan code.
+    support-core checks the direction again from its own prices when the change is carried out."""
+    if action.plan_code is None or target is None:
         return _handoff("tool_invalid_input")
     if subscription.status == "CANCELED" or action.plan_code == subscription.plan_code:
         return _handoff("plan_not_allowed")
-    return APPROVAL
+    if (target.currency, target.billing_interval) != (
+        subscription.currency,
+        subscription.billing_interval,
+    ):
+        return _handoff("plan_not_allowed")
+    if target.price_cents > subscription.price_cents:
+        return APPROVAL
+    return AUTOMATIC

@@ -770,6 +770,22 @@ ALL_POLICIES = [
 JUST_AFTER_CHARGE = datetime(2026, 11, 30, 9, 0, tzinfo=UTC)
 
 
+PLANS_JSON = {  # support-core's plan catalog, as GET /api/v1/plans/{code} returns it
+    code: {
+        "code": code,
+        "name": name,
+        "priceCents": cents,
+        "currency": "USD",
+        "billingInterval": "MONTH",
+    }
+    for code, name, cents in (
+        ("pro-monthly", "Pro", 4900),
+        ("team-monthly", "Team", 9900),
+        ("basic-monthly", "Basic", 900),
+    )
+}
+
+
 def account(request: httpx.Request) -> httpx.Response:
     """Every policy is retrieved; the account is T-DEMO-1's."""
     if request.method == "POST" and request.url.path == HANDOFFS_PATH:
@@ -780,6 +796,9 @@ def account(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=ALL_POLICIES)
     if request.url.path.startswith("/api/v1/me/subscriptions/"):
         return httpx.Response(200, json=SUBSCRIPTION_JSON)
+    if request.url.path.startswith("/api/v1/plans/"):
+        plan = PLANS_JSON.get(request.url.path.removeprefix("/api/v1/plans/"))
+        return httpx.Response(200, json=plan) if plan else httpx.Response(404, json={"status": 404})
     return httpx.Response(200, json=ORDERS_JSON)
 
 

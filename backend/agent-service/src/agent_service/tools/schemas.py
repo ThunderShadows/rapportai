@@ -150,6 +150,16 @@ class Handoff(ApiModel):
     created_at: datetime
 
 
+class Plan(ApiModel):
+    """One plan from support-core's catalog. decide compares its price with the current plan's."""
+
+    code: str
+    name: str
+    price_cents: int
+    currency: str
+    billing_interval: str
+
+
 class Refund(ApiModel):
     """A carried-out refund. support-core records only SUCCEEDED; anything else fails parsing."""
 
@@ -167,7 +177,7 @@ class PlanChange(ApiModel):
 
     plan_change_id: UUID
     ticket_id: str
-    approval_id: UUID
+    approval_id: UUID | None  # null when no approval was needed (a downgrade or same price)
     subscription_id: UUID
     from_plan_code: str
     to_plan_code: str

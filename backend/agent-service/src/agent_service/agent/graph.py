@@ -151,7 +151,9 @@ class Ticket(BaseModel):
 
 
 # already_resuming: another resume of this ticket holds it right now; this call did nothing.
-Outcome = Literal["answered", "handoff", "awaiting_approval", "approved", "already_resuming"]
+Outcome = Literal[
+    "answered", "handoff", "awaiting_approval", "approved", "acted", "already_resuming"
+]
 
 
 class AgentResult(BaseModel):
@@ -179,7 +181,8 @@ class AgentState(TypedDict, total=False):
     handoff_id: UUID  # set when the handoff node recorded the handoff in support-core
     ticket_id: str  # from the ticket at intake; resume reads the customer from here, never a caller
     customer_id: UUID
-    approval_action: RecommendedAction  # the one action decide passed
+    approval_action: RecommendedAction  # the one action decide passed that a person must approve
+    auto_action: RecommendedAction  # the one action decide passed that needs no approval
     approval_id: UUID  # set when support-core created the approval
     acted: bool  # set when the act step finished; resume never runs it again
 
@@ -247,15 +250,19 @@ class Acted(BaseModel):
     answer: str
 
 
-def _act(writes: WriteTools, action: RecommendedAction, approval_id: UUID) -> Acted:
-    """Carry out the approved action once, through support-core. Raises ToolError on any failure.
+def _act(writes: WriteTools, action: RecommendedAction, approval_id: UUID | None) -> Acted:
+    """Carry out the action once, through support-core. Raises ToolError on any failure.
 
-    The body is built from the same values the approval was created from, so it matches the
-    approval's hash. The currency for the reply is read before the write: a failed read hands off
-    with nothing written. A replay (the write already happened) is success.
+    With an approval, the body is built from the same values the approval was created from, so it
+    matches the approval's hash. Without one (approval_id None), only a plan change decide found
+    cheaper or same price can be here; support-core refuses an upgrade. The currency for the reply
+    is read before the write: a failed read hands off with nothing written. A replay (the write
+    already happened) is success.
     """
     _, params = _approval_target(action)
     if action.action == "issue_refund":
+        if approval_id is None:  # decide never makes a refund automatic
+            raise ToolError("invalid_input", "a refund needs an approval")
         orders = writes.reads.get_orders({})  # the same read decide makes
         order = next((o for o in orders if str(o.id) == params["orderId"]), None)
         if order is None:
@@ -469,7 +476,7 @@ def _build(
         """Code checks each refund and plan change against data it reads itself."""
         trace = [*state["trace"], "decide"]
         orders: list[Order] | None = None  # read once, only if a refund needs it
-        passed: list[RecommendedAction] = []
+        passed: list[tuple[RecommendedAction, bool]] = []  # (action, automatic)
         try:
             for action in state["draft"].recommended_actions:
                 if action.action == "issue_refund":
@@ -487,26 +494,33 @@ def _build(
                     [subscription] = tools.get_subscriptions(
                         {"subscription_id": action.subscription_id}
                     )
-                    decision = check_plan_change(action, subscription)
+                    plan = tools.get_plan(action.plan_code) if action.plan_code else None
+                    decision = check_plan_change(action, subscription, plan)
                 else:
                     continue
                 if decision.handoff_reason:
                     reason = decision.handoff_reason
                     return {"trace": [*trace, f"decide:{reason}"], "handoff_reason": reason}
-                trace.append(f"decide:approval_needed({action.action})")
-                passed.append(action)
+                step = "automatic" if decision.automatic else "approval_needed"
+                trace.append(f"decide:{step}({action.action})")
+                passed.append((action, decision.automatic))
         except ToolError as exc:
             return {
                 "trace": [*trace, f"decide:failed({exc.kind})"],
                 "handoff_reason": f"tool_{exc.kind}",
             }
         # Counted after every rule ran: a failed rule above already handed off with its reason.
-        if len(passed) > 1:  # one approval per ticket for now
+        if len(passed) > 1:  # one write per ticket for now, automatic or approved
             return {
                 "trace": [*trace, "decide:multiple_approvals"],
                 "handoff_reason": "multiple_approvals",
             }
-        return {"trace": trace, "approval_action": passed[0]} if passed else {"trace": trace}
+        if not passed:
+            return {"trace": trace}
+        [(action, automatic)] = passed
+        if automatic:
+            return {"trace": trace, "auto_action": action}
+        return {"trace": trace, "approval_action": action}
 
     def request_approval(state: AgentState) -> AgentState:
         """Create the approval. Never re-run on resume: the run pauses in the next node."""
@@ -549,9 +563,14 @@ def _build(
         return {"trace": trace, "handoff_reason": reasons.get(approval.status, "tool_conflict")}
 
     def act(state: AgentState) -> AgentState:
-        """Runs once per approved ticket. Any failure, a 409 included, hands off (fail closed)."""
+        """Runs once per ticket: after an approval, or straight after decide for an automatic
+        action. Any failure, a 409 included, hands off (fail closed)."""
+        automatic = state.get("auto_action")
         try:
-            done = _act(writes, state["approval_action"], state["approval_id"])
+            if automatic is not None:
+                done = _act(writes, automatic, None)
+            else:
+                done = _act(writes, state["approval_action"], state["approval_id"])
         except ToolError as exc:
             return {
                 "trace": [*state["trace"], f"act:failed({exc.kind})"],
@@ -569,6 +588,8 @@ def _build(
     def after_decide(state: AgentState) -> str:
         if state.get("handoff_reason"):
             return "handoff"
+        if state.get("auto_action"):
+            return "act"
         return "request_approval" if state.get("approval_action") else END
 
     def after_request(state: AgentState) -> str:
@@ -599,7 +620,7 @@ def _build(
         "investigate", after_investigate, ["investigate", "respond", "handoff"]
     )
     graph.add_conditional_edges("respond", after_respond, ["decide", "handoff", END])
-    graph.add_conditional_edges("decide", after_decide, ["handoff", "request_approval", END])
+    graph.add_conditional_edges("decide", after_decide, ["handoff", "act", "request_approval", END])
     graph.add_conditional_edges("request_approval", after_request, ["handoff", WAIT])
     graph.add_conditional_edges(WAIT, after_wait, ["handoff", "act"])
     graph.add_conditional_edges("act", after_act, ["handoff", END])
@@ -613,7 +634,7 @@ def _result(snapshot: StateSnapshot, llm_calls: list[LlmCall]) -> AgentResult:
     if reason:
         outcome: Outcome = "handoff"
     elif final.get("acted"):
-        outcome = "approved"
+        outcome = "approved" if final.get("approval_id") else "acted"
     elif snapshot.next:  # paused for a decision, or another resume is acting right now
         outcome = "awaiting_approval"
     else:

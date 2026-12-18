@@ -16,7 +16,7 @@ from agent_service.agent.policy_rules import (
     check_plan_change,
     check_refund,
 )
-from agent_service.tools import Order, Subscription
+from agent_service.tools import Order, Plan, Subscription
 
 SUB = UUID("00000000-0000-4000-8000-000000000301")
 FIRST = UUID("00000000-0000-4000-8000-000000000401")
@@ -191,11 +191,55 @@ def plan_change(plan_code: str) -> RecommendedAction:
     )
 
 
+def catalog_plan(
+    code: str, cents: int, currency: str = "USD", interval: str = "MONTH", name: str = "Plan"
+) -> Plan:
+    return Plan(
+        code=code, name=name, price_cents=cents, currency=currency, billing_interval=interval
+    )
+
+
+TEAM = catalog_plan("team-monthly", 9900)
+
+
 def test_plan_change_needs_approval() -> None:
-    decision = check_plan_change(plan_change("team-monthly"), subscription())
+    decision = check_plan_change(plan_change("team-monthly"), subscription(), TEAM)
 
     assert decision.handoff_reason is None
     assert decision.needs_approval is True
+    assert decision.automatic is False
+
+
+@pytest.mark.parametrize(("code", "cents"), [("basic-monthly", 900), ("pro-plus-monthly", 4900)])
+def test_a_cheaper_or_same_price_plan_is_automatic(code: str, cents: int) -> None:
+    decision = check_plan_change(plan_change(code), subscription(), catalog_plan(code, cents))
+
+    assert decision.handoff_reason is None
+    assert decision.needs_approval is False
+    assert decision.automatic is True
+
+
+def test_one_cent_more_needs_approval() -> None:
+    decision = check_plan_change(
+        plan_change("pro-plus-monthly"), subscription(), catalog_plan("pro-plus-monthly", 4901)
+    )
+
+    assert decision.needs_approval is True
+    assert decision.automatic is False
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        catalog_plan("basic-eur", 900, currency="EUR"),
+        catalog_plan("basic-yearly", 900, interval="YEAR"),
+    ],
+)
+def test_a_plan_with_another_currency_or_interval_is_not_allowed(target: Plan) -> None:
+    decision = check_plan_change(plan_change(target.code), subscription(), target)
+
+    assert decision.handoff_reason == "plan_not_allowed"
+    assert decision.automatic is False
 
 
 @pytest.mark.parametrize(
@@ -204,7 +248,8 @@ def test_plan_change_needs_approval() -> None:
 def test_plan_change_to_the_same_plan_or_on_a_canceled_subscription_is_not_allowed(
     plan: str, status: str
 ) -> None:
-    decision = check_plan_change(plan_change(plan), subscription(status=status))
+    target = catalog_plan(plan, 9900 if plan == "team-monthly" else 4900)
+    decision = check_plan_change(plan_change(plan), subscription(status=status), target)
 
     assert decision.handoff_reason == "plan_not_allowed"
 
