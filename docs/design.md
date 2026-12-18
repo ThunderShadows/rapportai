@@ -126,7 +126,8 @@ Policy limits and evidence requirements: see "Decide rules for refunds and plan 
 Before any money or plan write, the agent's `decide` node checks each recommended
 `issue_refund` and `change_plan` in code (`agent/policy_rules.py`). The model proposes; code
 decides. `decide` re-reads the order or subscription by id through the read tools and never uses
-amounts or dates the model wrote. Outcomes: approval needed, or a handoff with a specific reason.
+amounts or dates the model wrote. Outcomes: automatic (a plan change only), approval needed, or a
+handoff with a specific reason.
 There is no automatic decline; telling a customer "no" is left to a person in Phase A.
 
 - `issue_refund` citing `refund-policy`: the order is `PAID`, the charge is at most 14 days old,
@@ -136,15 +137,18 @@ There is no automatic decline; telling a customer "no" is left to a person in Ph
   the same subscription, for the same amount, at most 24 hours after an earlier `PAID` charge. No
   14-day window applies. Otherwise `not_a_duplicate`.
 - `issue_refund` citing any other policy: handed off as `no_policy`.
-- `change_plan`: needs approval. Changing to the current plan or on a `CANCELED` subscription is
-  `plan_not_allowed`. Automatic downgrades come with the `change_plan` endpoint, where
-  support-core decides the direction from its own plan prices.
-- An unknown `plan_code` is not checked by the agent (it cannot read the plan list). support-core
-  rejects it when the `change_plan` endpoint is built, and the agent hands off as
-  `plan_not_allowed`.
-- Two or more actions that each pass their rule are handed off as `multiple_approvals`: one
-  approval per ticket for now. The count is taken after every rule ran, so a ticket where any
-  action fails a rule is handed off with that rule's reason instead.
+- `change_plan`: `decide` reads the subscription and then the target plan (`GET
+  /api/v1/plans/{code}`, the code sent as one percent-encoded path segment). In order:
+  no `plan_code` → `tool_invalid_input`; the current plan or a `CANCELED` subscription →
+  `plan_not_allowed`; a different currency or billing interval → `plan_not_allowed`; a higher
+  price → approval needed; a lower or the same price → **automatic** (trace
+  `decide:automatic(change_plan)`). support-core decides the direction again from its own prices
+  when the change is carried out and refuses an upgrade without an approval (`409`).
+- An unknown `plan_code` is `404` from the plan read: handed off as `tool_not_found` before any
+  approval or write. A failed plan read (`5xx`) is `tool_backend_error`.
+- Two or more actions that each pass their rule, automatic or not, are handed off as
+  `multiple_approvals`: one write per ticket for now. The count is taken after every rule ran, so a
+  ticket where any action fails a rule is handed off with that rule's reason instead.
 - The 14-day and 24-hour numbers are copies of the seeded policy text; a test fails if they
   differ from it.
 - support-core re-checks the money rules when the write endpoints are built; these agent rules
@@ -340,9 +344,23 @@ itself when the change is carried out.
   `X-Customer-Id` is required). Odd spellings of the path are `400` from the strict-path filter.
 - Not a model tool: agent-service calls it from code during `decide`.
 
+### Plan change without approval (agent side)
+
+When `decide` passes exactly one `change_plan` as automatic, the run goes straight from `decide` to
+the act step; nothing is asked or paused.
+
+- The body is `ticketId`, `subscriptionId` and `planCode`, with **no `approvalId` key**
+  (`POST /api/v1/me/plan-changes`). The response must have `approvalId: null`; any other value is
+  `tool_backend_error`.
+- Steps 2 to 5 and the failure handling are the same as for an approved action (below).
+- The ticket's outcome is `acted` (an approved action's is `approved`), and its `approval_id` is
+  empty.
+- If the process stops inside the act step, running the ticket again continues the run at that
+  step and sends the identical body; support-core replays the stored response (`:replayed`).
+
 ### Pause and resume (agent side)
 
-When `decide` passes exactly one refund or plan change, the agent asks for approval and pauses.
+When `decide` passes exactly one refund or an upgrade, the agent asks for approval and pauses.
 Nothing else is written until a person decides and `resume_ticket` reads that decision.
 
 - Two steps: `request_approval` creates the approval (`POST /api/v1/me/approvals`) and stores its id

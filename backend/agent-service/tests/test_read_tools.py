@@ -190,3 +190,56 @@ def test_search_kb_with_no_match_is_an_empty_list() -> None:
     tools = make_tools(lambda _: httpx.Response(200, json=[]))
 
     assert tools.search_kb({"query": "reset my password"}) == []
+
+
+# --- get_plan: code-only, never offered to the model ---
+
+PLAN_JSON = {
+    "code": "basic-monthly",
+    "name": "Basic",
+    "priceCents": 900,
+    "currency": "USD",
+    "billingInterval": "MONTH",
+}
+
+
+def test_get_plan_reads_one_plan_from_the_catalog() -> None:
+    sent: list[httpx.Request] = []
+    tools = make_tools(lambda request: httpx.Response(200, json=PLAN_JSON), sent)
+
+    plan = tools.get_plan("basic-monthly")
+
+    assert (plan.code, plan.name, plan.price_cents, plan.currency, plan.billing_interval) == (
+        "basic-monthly",
+        "Basic",
+        900,
+        "USD",
+        "MONTH",
+    )
+    assert [r.url.path for r in sent] == ["/api/v1/plans/basic-monthly"]
+
+
+def test_get_plan_for_an_unknown_code_is_not_found() -> None:
+    tools = make_tools(lambda request: httpx.Response(404, json={"status": 404}))
+
+    with pytest.raises(ToolError) as caught:
+        tools.get_plan("no-such-plan")
+
+    assert caught.value.kind == "not_found"
+
+
+@pytest.mark.parametrize("code", ["../me/customer", "a/b", "..", "%2e%2e", "x?y=1"])
+def test_get_plan_sends_the_code_as_one_encoded_path_segment(code: str) -> None:
+    # The code comes from the model's draft. It must never reach another route.
+    sent: list[httpx.Request] = []
+    tools = make_tools(lambda request: httpx.Response(404, json={"status": 404}), sent)
+
+    with pytest.raises(ToolError):
+        tools.get_plan(code)
+
+    [request] = sent
+    raw = request.url.raw_path.decode()
+    assert raw.startswith("/api/v1/plans/")
+    segment = raw.removeprefix("/api/v1/plans/")
+    assert "/" not in segment and "?" not in segment and segment not in ("..", ".")
+    assert request.url.query == b""
