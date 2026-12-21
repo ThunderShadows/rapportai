@@ -243,3 +243,62 @@ def test_get_plan_sends_the_code_as_one_encoded_path_segment(code: str) -> None:
     segment = raw.removeprefix("/api/v1/plans/")
     assert "/" not in segment and "?" not in segment and segment not in ("..", ".")
     assert request.url.query == b""
+
+
+# --- get_subscriptions: a pending (SCHEDULED) plan change ---
+
+PENDING_JSON = {
+    "planChangeId": "00000000-0000-4000-8000-000000000501",
+    "toPlanCode": "basic-monthly",
+    "toPlanName": "Basic",
+    "direction": "DOWNGRADE",
+    "effectiveAt": "2026-12-29T10:00:00Z",
+}
+
+
+def subscription_with(pending: object, *, omit: bool = False) -> ReadTools:
+    body = dict(SUBSCRIPTION_JSON) if omit else {**SUBSCRIPTION_JSON, "pendingPlanChange": pending}
+    return make_tools(lambda request: httpx.Response(200, json=body))
+
+
+def test_a_pending_plan_change_is_parsed() -> None:
+    [subscription] = subscription_with(PENDING_JSON).get_subscriptions(
+        {"subscription_id": str(SUBSCRIPTION)}
+    )
+
+    pending = subscription.pending_plan_change
+    assert pending is not None
+    assert pending.plan_change_id == UUID(PENDING_JSON["planChangeId"])
+    assert (pending.to_plan_code, pending.to_plan_name, pending.direction) == (
+        "basic-monthly",
+        "Basic",
+        "DOWNGRADE",
+    )
+    assert pending.effective_at.isoformat() == "2026-12-29T10:00:00+00:00"
+
+
+@pytest.mark.parametrize("omit", [False, True], ids=["null", "missing"])
+def test_no_pending_plan_change_is_none(omit: bool) -> None:
+    [subscription] = subscription_with(None, omit=omit).get_subscriptions(
+        {"subscription_id": str(SUBSCRIPTION)}
+    )
+
+    assert subscription.pending_plan_change is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"direction": "UPGRADE"},  # a scheduled change is never an upgrade
+        {"toPlanName": ""},
+        {"effectiveAt": "2026-12-29T10:00:00"},  # no offset
+    ],
+    ids=["upgrade", "blank-name", "no-offset"],
+)
+def test_a_malformed_pending_plan_change_is_a_backend_error(bad: dict[str, str]) -> None:
+    tools = subscription_with({**PENDING_JSON, **bad})
+
+    with pytest.raises(ToolError) as caught:
+        tools.get_subscriptions({"subscription_id": str(SUBSCRIPTION)})
+
+    assert caught.value.kind == "backend_error"

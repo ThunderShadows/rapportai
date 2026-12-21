@@ -98,6 +98,16 @@ class Customer(ApiModel):
     created_at: datetime
 
 
+class PendingPlanChange(ApiModel):
+    """A plan change waiting for the period end (SCHEDULED). It has not happened yet."""
+
+    plan_change_id: UUID
+    to_plan_code: str
+    to_plan_name: str = Field(min_length=1)
+    direction: Literal["DOWNGRADE", "SAME_PRICE"]  # an upgrade is never scheduled
+    effective_at: AwareDatetime
+
+
 class Subscription(ApiModel):
     id: UUID
     plan_code: str
@@ -107,6 +117,7 @@ class Subscription(ApiModel):
     billing_interval: str
     status: str
     current_period_end: AwareDatetime  # decide compares it; an offset-less value is refused
+    pending_plan_change: PendingPlanChange | None = None
 
 
 class Order(ApiModel):
