@@ -338,7 +338,16 @@ follow-ups.
 change) once `effective_at` has passed. It changes the subscription's plan only: no order, no money,
 and `current_period_end` does not move.
 
-- Not run on a timer yet; it is called directly (tests). Scheduling comes in a separate change.
+- Scheduling (`PlanChangeScheduling`): `runOnce()` runs on a fixed delay, only when
+  `support-core.jobs.apply-scheduled-plan-changes.enabled` is `true`. A missing flag means off;
+  `application.yml` sets it from `SUPPORT_CORE_JOBS_APPLY_SCHEDULED_PLAN_CHANGES_ENABLED`, default
+  `true`. Set that variable to `false` to stop the job; due changes then wait, still `SCHEDULED`.
+  - `@EnableScheduling` sits on that class only, so with the flag off nothing is scheduled.
+  - `delay` and `initial-delay` are ISO-8601 durations, both `PT1M` by default. A fixed delay never
+    overlaps runs on one instance; across instances `SKIP LOCKED` keeps each row to one runner.
+  - A run that throws is logged (error class only) and not rethrown; the next run still happens.
+    A summary (applied, skipped, failed counts) is logged only when a run did something.
+  - Integration tests turn the flag off in their shared setup and call `runOnce()` themselves.
 - One row per transaction, up to 100 rows per run; one `now` from the `Clock` per run.
   1. Claim one due row: `status = 'SCHEDULED' AND effective_at <= now`, oldest `effective_at`
      first, `FOR UPDATE SKIP LOCKED`. A row another runner holds is passed over, not waited on.

@@ -21,6 +21,11 @@ support-core:
   # Shared secret a person's tool sends in X-Approver-Key to approve or reject. agent-service never
   # holds it. No default; startup fails if it is missing, blank, or equal to the service key.
   approver-api-key: ${SUPPORT_CORE_APPROVER_API_KEY}
+  jobs:
+    apply-scheduled-plan-changes:
+      # Applies due SCHEDULED plan changes. A missing flag means off; set the env var to false to stop it.
+      enabled: ${SUPPORT_CORE_JOBS_APPLY_SCHEDULED_PLAN_CHANGES_ENABLED:true}
+      delay: PT1M # pause between the end of one run and the start of the next
 
 management:
   endpoints:
