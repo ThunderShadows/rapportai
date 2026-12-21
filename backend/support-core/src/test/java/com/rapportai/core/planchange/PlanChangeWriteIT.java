@@ -848,9 +848,10 @@ class PlanChangeWriteIT extends PostgresContainerSupport {
 		assertThatThrownBy(() -> insertDirectly(team, "UPGRADE", "SCHEDULED", 0))
 			.isInstanceOf(DataIntegrityViolationException.class)
 			.hasMessageContaining("plan_change_upgrade_iff_applied");
+		// A downgrade may now be APPLIED, but only by the scheduled-change job and only with applied_at set.
 		assertThatThrownBy(() -> insertDirectly(basic, "DOWNGRADE", "APPLIED", 0))
 			.isInstanceOf(DataIntegrityViolationException.class)
-			.hasMessageContaining("plan_change_upgrade_iff_applied");
+			.hasMessageContaining("plan_change_applied_at_iff_applied");
 		assertThatThrownBy(() -> insertDirectly(basic, "DOWNGRADE", "SCHEDULED", 100))
 			.isInstanceOf(DataIntegrityViolationException.class)
 			.hasMessageContaining("plan_change_scheduled_has_no_charge");

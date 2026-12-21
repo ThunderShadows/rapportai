@@ -206,9 +206,9 @@ public class PlanChangeWriteService {
 		final Instant effective = effectiveAt;
 		var created = jdbc.sql("""
 				INSERT INTO plan_change (customer_id, subscription_id, from_plan_id, to_plan_id, direction, status,
-				    effective_at, proration_cents, order_id, ticket_id, approval_id)
+				    effective_at, proration_cents, order_id, ticket_id, approval_id, applied_at)
 				VALUES (:customer, :subscription, :from, :to, :direction, :status, :effective, :proration, :order,
-				    :ticket, :approval)
+				    :ticket, :approval, :applied)
 				RETURNING id, created_at""")
 			.param("customer", customerId)
 			.param("subscription", change.subscriptionId())
@@ -221,6 +221,8 @@ public class PlanChangeWriteService {
 			.param("order", orderId)
 			.param("ticket", change.ticketId())
 			.param("approval", change.approvalId())
+			// An upgrade takes effect now; a scheduled change gets applied_at when the job applies it.
+			.param("applied", status.equals("APPLIED") ? OffsetDateTime.ofInstant(now, ZoneOffset.UTC) : null)
 			.query((rs, row) -> new PlanChangeResponse(rs.getObject(1, UUID.class), change.ticketId(),
 					change.approvalId(), change.subscriptionId(), current.code(), target.code(), target.name(), direction,
 					finalStatus, effective, charged, order, rs.getObject(2, OffsetDateTime.class).toInstant()))
