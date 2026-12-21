@@ -987,3 +987,32 @@ def test_an_offset_less_subscription_timestamp_is_a_backend_error_and_hands_off(
 
     assert result.handoff_reason == "tool_backend_error"
     assert handoff_posts(sent) == ["tool_backend_error"]
+
+
+def test_the_model_sees_a_pending_plan_change_in_the_subscription_it_reads() -> None:
+    pending = {
+        "planChangeId": "00000000-0000-4000-8000-000000000501",
+        "toPlanCode": "basic-monthly",
+        "toPlanName": "Basic",
+        "direction": "DOWNGRADE",
+        "effectiveAt": "2026-12-29T10:00:00Z",
+    }
+
+    def with_pending(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/v1/me/subscriptions/"):
+            return httpx.Response(200, json={**SUBSCRIPTION_JSON, "pendingPlanChange": pending})
+        return account(request)
+
+    llm = FakeLlm(turns=[call("get_subscriptions", subscription_id=SUBSCRIPTION_ID), ANSWER])
+
+    run_ticket(TICKET, llm, client(with_pending, []), NoSleep().policy())
+
+    tool_message = llm.turn_inputs[1][-1]
+    [seen] = json.loads(str(tool_message.content))
+    assert seen["pending_plan_change"] == {
+        "plan_change_id": "00000000-0000-4000-8000-000000000501",
+        "to_plan_code": "basic-monthly",
+        "to_plan_name": "Basic",
+        "direction": "DOWNGRADE",
+        "effective_at": "2026-12-29T10:00:00Z",
+    }

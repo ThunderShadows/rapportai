@@ -326,7 +326,6 @@ follow-ups.
     `approval_id = null`, no order, and the subscription keeps its plan.
   - Response `201` as above with `approvalId: null`; a replay returns the stored body with
     `Idempotent-Replayed: true`.
-- Follow-up: `get_subscription` does not show a scheduled change yet.
 - Follow-up: a `TRIALING` subscription can be upgraded and is charged the prorated difference; the
   policy does not cover trials.
 - Follow-up: an upgrade charge is a plain `PAID` order linked from `plan_change.order_id`; orders
@@ -372,6 +371,26 @@ and `current_period_end` does not move.
   reasons), `applied_at` set exactly on `APPLIED` rows (backfilled from `effective_at` for upgrades
   applied before V13), and a partial index on `effective_at` for `SCHEDULED` rows.
 - Follow-up: billing (move the period, charge the new price) is a separate task.
+
+### Pending plan change in `get_subscription` (support-core and agent schema)
+
+Both subscription reads (`GET /api/v1/me/subscriptions` and `/{id}`) carry `pendingPlanChange`,
+so the agent can tell a customer what is already scheduled.
+
+- Shape: `{planChangeId, toPlanCode, toPlanName, direction, effectiveAt}`. `direction` is
+  `DOWNGRADE` or `SAME_PRICE`; an upgrade is never scheduled.
+- `null` when the subscription has no `SCHEDULED` change. The key is always present.
+- `SCHEDULED` only: `APPLIED` and `SKIPPED` rows are history and are never shown. A change that is
+  due but not applied yet (the job runs on a delay) is still shown, with `effectiveAt` in the past.
+- One query per request for all listed subscriptions, filtered by the session customer as well as
+  the subscription ids, so another customer's row never comes back. On the single read, the
+  ownership check (`403`/`404`) runs first and the query only after it.
+- agent-service: `Subscription.pending_plan_change` is `PendingPlanChange | None` (default `None`).
+  A malformed value (another direction, a blank plan name, a time without an offset) fails parsing,
+  so the read is a `backend_error` and the ticket is handed off.
+- Follow-up: `decide` does not use it yet. A plan change asked for while another is pending reaches
+  support-core and gets `409` (`tool_conflict` handoff), after an approval if it is an upgrade.
+  Handing off earlier in `decide` is a separate change.
 
 ### Read a plan (`GET /api/v1/plans/{code}`, support-core)
 
