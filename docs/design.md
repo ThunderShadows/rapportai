@@ -307,10 +307,11 @@ follow-ups.
   the target plan's `name` when the change was carried out. A replay returns the stored body with
   `Idempotent-Replayed: true`, even after time has moved on, so a response stored before
   `toPlanName` was added is replayed without it.
-- Schema (V12): `plan_change` with `UNIQUE (approval_id)`, at most one `SCHEDULED` change per
-  subscription (partial unique index), only an `UPGRADE` can be `APPLIED`, a `SCHEDULED` row has no
-  charge, and the subscription, order, ticket and approval are all tied to the same customer by
-  composite foreign keys.
+- Schema (V12, V13): `plan_change` with `UNIQUE (approval_id)`, at most one `SCHEDULED` change per
+  subscription (partial unique index), an `UPGRADE` is always `APPLIED`, only an `UPGRADE` carries a
+  charge, `applied_at` is set exactly on `APPLIED` rows (an upgrade: when it was carried out), and
+  the subscription, order, ticket and approval are all tied to the same customer by composite
+  foreign keys.
 - **No-approval path** (`approvalId` missing or `null`):
   - Shape and ownership exactly as above (`422`, `404`), without the approval.
   - Idempotency key: ticket + `change_plan` + **subscription id**. The request hash covers
@@ -325,12 +326,43 @@ follow-ups.
     `approval_id = null`, no order, and the subscription keeps its plan.
   - Response `201` as above with `approvalId: null`; a replay returns the stored body with
     `Idempotent-Replayed: true`.
-- Follow-up: nothing applies `SCHEDULED` changes at `current_period_end` yet (renewal job).
 - Follow-up: `get_subscription` does not show a scheduled change yet.
 - Follow-up: a `TRIALING` subscription can be upgraded and is charged the prorated difference; the
   policy does not cover trials.
 - Follow-up: an upgrade charge is a plain `PAID` order linked from `plan_change.order_id`; orders
   have no type column.
+
+### Apply scheduled plan changes (job, support-core)
+
+`ScheduledPlanChangeJob.runOnce()` applies `SCHEDULED` plan changes (a downgrade or same-price
+change) once `effective_at` has passed. It changes the subscription's plan only: no order, no money,
+and `current_period_end` does not move.
+
+- Not run on a timer yet; it is called directly (tests). Scheduling comes in a separate change.
+- One row per transaction, up to 100 rows per run; one `now` from the `Clock` per run.
+  1. Claim one due row: `status = 'SCHEDULED' AND effective_at <= now`, oldest `effective_at`
+     first, `FOR UPDATE SKIP LOCKED`. A row another runner holds is passed over, not waited on.
+  2. Lock the subscription alone (`FOR UPDATE`, no join), as the write path does. Lock order:
+     plan change, then subscription; the write path never locks `plan_change` rows.
+  3. Subscription not `ACTIVE`/`TRIALING`: the row becomes `SKIPPED` with `skip_reason =
+     subscription_not_changeable`. Its plan is not the change's from-plan any more: `SKIPPED` with
+     `plan_changed`. The plan is left as it is either way, and the row stops being due.
+  4. Otherwise the subscription moves to the target plan and the row becomes `APPLIED` with
+     `applied_at` = now, in the same transaction. The row update must change exactly one row.
+- Idempotency is the state change itself: only a `SCHEDULED` row is claimed, and it leaves its
+  transaction `APPLIED` or `SKIPPED`. A second run, or a second runner, finds nothing to do. No
+  `idempotency_keys` row is written: there is no caller and no request to replay.
+- Failure: the row's transaction rolls back (it stays `SCHEDULED`, retried by a later run), the
+  error class and plan-change id are logged, and the run goes on. A row that failed is not claimed
+  again in the same run. If the claim itself fails, the run stops.
+- A replay of the original `POST /api/v1/me/plan-changes` still returns the stored response
+  (`status: SCHEDULED`): a stored response is history.
+- Nothing moves `current_period_end` yet, so after the job a subscription is past its period end and
+  a new plan change is `409` ("not inside its current billing period") until billing exists.
+- Schema (V13): status `SKIPPED`, `skip_reason` set exactly on `SKIPPED` rows (one of the two
+  reasons), `applied_at` set exactly on `APPLIED` rows (backfilled from `effective_at` for upgrades
+  applied before V13), and a partial index on `effective_at` for `SCHEDULED` rows.
+- Follow-up: billing (move the period, charge the new price) is a separate task.
 
 ### Read a plan (`GET /api/v1/plans/{code}`, support-core)
 
