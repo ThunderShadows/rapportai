@@ -1016,3 +1016,31 @@ def test_the_model_sees_a_pending_plan_change_in_the_subscription_it_reads() -> 
         "direction": "DOWNGRADE",
         "effective_at": "2026-12-29T10:00:00Z",
     }
+
+
+def with_pending_change(request: httpx.Request) -> httpx.Response:
+    """T-DEMO-1's account, with a downgrade to Basic already scheduled for the period end."""
+    if request.method == "GET" and request.url.path.startswith("/api/v1/me/subscriptions/"):
+        pending = {
+            "planChangeId": "00000000-0000-4000-8000-000000000501",
+            "toPlanCode": "basic-monthly",
+            "toPlanName": "Basic",
+            "direction": "DOWNGRADE",
+            "effectiveAt": "2026-12-29T10:00:00Z",
+        }
+        return httpx.Response(200, json={**SUBSCRIPTION_JSON, "pendingPlanChange": pending})
+    return account(request)
+
+
+@pytest.mark.parametrize(
+    "plan_code", ["team-monthly", "basic-monthly"], ids=["upgrade", "downgrade"]
+)
+def test_a_plan_change_while_one_is_pending_is_handed_off_before_any_write(plan_code: str) -> None:
+    result, sent = run_with(plan_change(plan_code), handler=with_pending_change)
+
+    assert result.outcome == "handoff"
+    assert result.handoff_reason == "plan_not_allowed"
+    assert "decide:plan_not_allowed" in result.trace
+    # No approval and no plan change is requested: the only write is the handoff.
+    assert [r.url.path for r in sent if r.method == "POST"] == [HANDOFFS_PATH]
+    assert handoff_posts(sent) == ["plan_not_allowed"]

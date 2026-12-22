@@ -17,6 +17,7 @@ from agent_service.agent.policy_rules import (
     check_refund,
 )
 from agent_service.tools import Order, Plan, Subscription
+from agent_service.tools.schemas import PendingPlanChange
 
 SUB = UUID("00000000-0000-4000-8000-000000000301")
 FIRST = UUID("00000000-0000-4000-8000-000000000401")
@@ -169,7 +170,9 @@ def test_refund_citing_a_non_refund_policy_is_handed_off() -> None:
 # --- change_plan (PR 1: always needs approval; support-core decides direction later) ---
 
 
-def subscription(plan: str = "pro-monthly", status: str = "ACTIVE") -> Subscription:
+def subscription(
+    plan: str = "pro-monthly", status: str = "ACTIVE", pending: PendingPlanChange | None = None
+) -> Subscription:
     return Subscription(
         id=SUB,
         plan_code=plan,
@@ -179,6 +182,7 @@ def subscription(plan: str = "pro-monthly", status: str = "ACTIVE") -> Subscript
         billing_interval="MONTH",
         status=status,
         current_period_end=CHARGED,
+        pending_plan_change=pending,
     )
 
 
@@ -252,6 +256,45 @@ def test_plan_change_to_the_same_plan_or_on_a_canceled_subscription_is_not_allow
     decision = check_plan_change(plan_change(plan), subscription(status=status), target)
 
     assert decision.handoff_reason == "plan_not_allowed"
+
+
+# A downgrade to basic-monthly is already scheduled for the period end.
+PENDING = PendingPlanChange(
+    plan_change_id=UUID("00000000-0000-4000-8000-000000000501"),
+    to_plan_code="basic-monthly",
+    to_plan_name="Basic",
+    direction="DOWNGRADE",
+    effective_at=CHARGED,
+)
+
+
+def test_an_upgrade_while_a_change_is_pending_is_not_allowed() -> None:
+    decision = check_plan_change(plan_change("team-monthly"), subscription(pending=PENDING), TEAM)
+
+    assert decision.handoff_reason == "plan_not_allowed"
+    assert decision.needs_approval is False
+
+
+@pytest.mark.parametrize(("code", "cents"), [("starter-monthly", 1900), ("pro-plus-monthly", 4900)])
+def test_a_cheaper_or_same_price_change_while_one_is_pending_is_not_allowed(
+    code: str, cents: int
+) -> None:
+    decision = check_plan_change(
+        plan_change(code), subscription(pending=PENDING), catalog_plan(code, cents)
+    )
+
+    assert decision.handoff_reason == "plan_not_allowed"
+    assert decision.automatic is False
+
+
+def test_asking_again_for_the_pending_target_is_not_allowed() -> None:
+    target = catalog_plan("basic-monthly", 900)
+    decision = check_plan_change(
+        plan_change("basic-monthly"), subscription(pending=PENDING), target
+    )
+
+    assert decision.handoff_reason == "plan_not_allowed"
+    assert decision.automatic is False
 
 
 # --- The numbers in code must match the policy text word for word ---

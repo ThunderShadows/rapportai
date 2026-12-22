@@ -75,11 +75,14 @@ def check_plan_change(
 ) -> Decision:
     """A cheaper or same-price plan is automatic (the plan-change policy); a more expensive one
     needs approval. `target` is the plan read from support-core, None only without a plan code.
+    A subscription with a scheduled change takes no other change until that one is applied.
     support-core checks the direction again from its own prices when the change is carried out."""
     if action.plan_code is None or target is None:
         return _handoff("tool_invalid_input")
     if subscription.status == "CANCELED" or action.plan_code == subscription.plan_code:
         return _handoff("plan_not_allowed")
+    if subscription.pending_plan_change is not None:
+        return _handoff("plan_not_allowed")  # before the price check: never reaches an approval
     if (target.currency, target.billing_interval) != (
         subscription.currency,
         subscription.billing_interval,
