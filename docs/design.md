@@ -140,7 +140,9 @@ There is no automatic decline; telling a customer "no" is left to a person in Ph
 - `change_plan`: `decide` reads the subscription and then the target plan (`GET
   /api/v1/plans/{code}`, the code sent as one percent-encoded path segment). In order:
   no `plan_code` → `tool_invalid_input`; the current plan or a `CANCELED` subscription →
-  `plan_not_allowed`; a different currency or billing interval → `plan_not_allowed`; a higher
+  `plan_not_allowed`; a subscription with a pending scheduled change (`pending_plan_change`, any
+  target, the pending one included) → `plan_not_allowed`, before any approval is requested; a
+  different currency or billing interval → `plan_not_allowed`; a higher
   price → approval needed; a lower or the same price → **automatic** (trace
   `decide:automatic(change_plan)`). support-core decides the direction again from its own prices
   when the change is carried out and refuses an upgrade without an approval (`409`).
@@ -388,9 +390,9 @@ so the agent can tell a customer what is already scheduled.
 - agent-service: `Subscription.pending_plan_change` is `PendingPlanChange | None` (default `None`).
   A malformed value (another direction, a blank plan name, a time without an offset) fails parsing,
   so the read is a `backend_error` and the ticket is handed off.
-- Follow-up: `decide` does not use it yet. A plan change asked for while another is pending reaches
-  support-core and gets `409` (`tool_conflict` handoff), after an approval if it is an upgrade.
-  Handing off earlier in `decide` is a separate change.
+- `decide` hands off a plan change on a subscription with a pending change as `plan_not_allowed`
+  (see the decide rules). support-core's `409` still covers a change scheduled after `decide` read
+  the subscription, such as by another ticket while an approval waits (`tool_conflict` at `act`).
 
 ### Read a plan (`GET /api/v1/plans/{code}`, support-core)
 
