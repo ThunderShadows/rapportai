@@ -5,7 +5,7 @@ public enum WriteAction {
 
 	ADD_NOTE("add_note"), ISSUE_REFUND("issue_refund"), CHANGE_PLAN("change_plan"),
 	CANCEL_SUBSCRIPTION("cancel_subscription"), ESCALATE_TO_HUMAN("escalate_to_human"),
-	REQUEST_APPROVAL("request_approval");
+	REQUEST_APPROVAL("request_approval"), CANCEL_PLAN_CHANGE("cancel_plan_change");
 
 	private final String wireName;
 

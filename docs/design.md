@@ -162,14 +162,14 @@ There is no automatic decline; telling a customer "no" is left to a person in Ph
 plan. `GET /api/v1/me/approvals/{id}` returns the approval's current state (POST returns and replays it
 as created, so the decision is read with GET).
 
-- Body: `ticketId`, `action` (`issue_refund` or `change_plan`), `targetId`, `params`, `reason`,
-  `policy`. `params` is validated per action and must have exactly these fields:
+- Body: `ticketId`, `action` (`issue_refund`, `change_plan` or `cancel_plan_change`), `targetId`,
+  `params`, `reason`, `policy`. `params` is validated per action and must have exactly these fields:
   `issue_refund` → `orderId` (UUID) and `amountCents` (integer > 0); `change_plan` →
-  `subscriptionId` (UUID) and `planCode` (non-blank). Unknown actions, unknown or missing fields,
-  floats and strings for amounts are `422`. `targetId` must equal the order or subscription in
-  `params` (`422` otherwise).
-- The ticket, order and subscription must be the session customer's; otherwise `404`, the same for
-  missing and another customer's.
+  `subscriptionId` (UUID) and `planCode` (non-blank); `cancel_plan_change` → `planChangeId` (UUID).
+  Unknown actions, unknown or missing fields, floats and strings for amounts are `422`. `targetId`
+  must equal the order, subscription or plan change in `params` (`422` otherwise).
+- The ticket, order, subscription and plan change must be the session customer's; otherwise `404`,
+  the same for missing and another customer's.
 - Idempotency key: ticket + `request_approval` + target. The request hash is the canonical SHA-256 of
   `{ticketId, action, targetId, params}` after validation, so reordered keys or different
   whitespace replay; a changed amount or plan on the same target is `409`. A different order is a

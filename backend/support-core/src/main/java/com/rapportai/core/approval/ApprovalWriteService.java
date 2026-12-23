@@ -61,7 +61,7 @@ public class ApprovalWriteService {
 		// Shape first (422), then ownership (404), then the key: nothing is stored for a bad request.
 		var params = ApprovalParams.parse(request.action(), request.params());
 		if (!params.target().toString().equalsIgnoreCase(request.targetId())) {
-			throw new UnprocessableException("targetId must equal the order or subscription in params");
+			throw new UnprocessableException("targetId must equal the order, subscription or plan change in params");
 		}
 		requireOwned("SELECT EXISTS (SELECT 1 FROM ticket WHERE id = :id AND customer_id = :customer)",
 				request.ticketId(), customerId, "Ticket not found.");
@@ -72,6 +72,9 @@ public class ApprovalWriteService {
 			case ApprovalParams.PlanChange change -> requireOwned(
 					"SELECT EXISTS (SELECT 1 FROM subscription WHERE id = :id AND customer_id = :customer)",
 					change.subscriptionId(), customerId, "Subscription not found.");
+			case ApprovalParams.PlanChangeCancel cancel -> requireOwned(
+					"SELECT EXISTS (SELECT 1 FROM plan_change WHERE id = :id AND customer_id = :customer)",
+					cancel.planChangeId(), customerId, "Plan change not found.");
 		}
 
 		var target = params.target().toString();
@@ -138,6 +141,16 @@ public class ApprovalWriteService {
 		var params = new ApprovalParams.PlanChange(subscriptionId, planCode);
 		return CanonicalJson.sha256(mapper,
 				new ApprovalIdentity(ticketId, "change_plan", params.target().toString(), params));
+	}
+
+	/**
+	 * The request_hash a cancel_plan_change approval stores, rebuilt from the cancel's ticket and plan
+	 * change with the same recipe as request(). A cancel must match it exactly.
+	 */
+	public byte[] planChangeCancelHash(String ticketId, UUID planChangeId) {
+		var params = new ApprovalParams.PlanChangeCancel(planChangeId);
+		return CanonicalJson.sha256(mapper,
+				new ApprovalIdentity(ticketId, "cancel_plan_change", params.target().toString(), params));
 	}
 
 	@Transactional(readOnly = true)

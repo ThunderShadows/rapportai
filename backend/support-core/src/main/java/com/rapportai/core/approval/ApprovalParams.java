@@ -12,7 +12,7 @@ import com.rapportai.core.common.UnprocessableException;
  */
 public sealed interface ApprovalParams {
 
-	/** The order or subscription the action is on; must equal the request's targetId. */
+	/** The order, subscription or plan change the action is on; must equal the request's targetId. */
 	UUID target();
 
 	/** issue_refund: a positive integer amount in cents from one order. */
@@ -28,6 +28,14 @@ public sealed interface ApprovalParams {
 		@Override
 		public UUID target() {
 			return subscriptionId;
+		}
+	}
+
+	/** cancel_plan_change: cancel one scheduled plan change before it is due. */
+	record PlanChangeCancel(UUID planChangeId) implements ApprovalParams {
+		@Override
+		public UUID target() {
+			return planChangeId;
 		}
 	}
 
@@ -47,7 +55,12 @@ public sealed interface ApprovalParams {
 				yield new PlanChange(uuid(params.get("subscriptionId"), "subscriptionId"),
 						planCode(params.get("planCode")));
 			}
-			default -> throw new UnprocessableException("action must be issue_refund or change_plan");
+			case "cancel_plan_change" -> {
+				requireExactly(params, Set.of("planChangeId"));
+				yield new PlanChangeCancel(uuid(params.get("planChangeId"), "planChangeId"));
+			}
+			default -> throw new UnprocessableException(
+					"action must be issue_refund, change_plan or cancel_plan_change");
 		};
 	}
 
