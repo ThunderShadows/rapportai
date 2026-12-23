@@ -367,12 +367,62 @@ and `current_period_end` does not move.
   again in the same run. If the claim itself fails, the run stops.
 - A replay of the original `POST /api/v1/me/plan-changes` still returns the stored response
   (`status: SCHEDULED`): a stored response is history.
-- Nothing moves `current_period_end` yet, so after the job a subscription is past its period end and
-  a new plan change is `409` ("not inside its current billing period") until billing exists.
+- This job does not move `current_period_end`; the renewal job does (see "Renew subscriptions").
+  Until a subscription is renewed it is past its period end, and a new plan change is `409` ("not
+  inside its current billing period").
 - Schema (V13): status `SKIPPED`, `skip_reason` set exactly on `SKIPPED` rows (one of the two
   reasons), `applied_at` set exactly on `APPLIED` rows (backfilled from `effective_at` for upgrades
   applied before V13), and a partial index on `effective_at` for `SCHEDULED` rows.
-- Follow-up: billing (move the period, charge the new price) is a separate task.
+
+### Renew subscriptions (job, support-core)
+
+`SubscriptionRenewalJob.runOnce()` renews `ACTIVE` subscriptions whose `current_period_end` has
+passed: it charges the plan's full price and moves the period one interval. Nothing runs it on a
+timer yet; it is called directly (tests). Scheduling comes in a separate change.
+
+- One subscription and one period per transaction:
+  1. claim one subscription: `ACTIVE`, `current_period_end <= now`, no `SCHEDULED` plan change with
+     `effective_at <= now`, not already failed in this run; ordered by `current_period_end, id`,
+     `LIMIT 1 FOR UPDATE SKIP LOCKED` (the subscription row, which the plan change write path and
+     job also lock);
+  2. read the plan it is on now: price, currency, interval;
+  3. `next` = the period end plus one month or one year (UTC calendar);
+  4. charge the full price through `PaymentGateway`, with the new renewal's id as the charge's
+     idempotency key (a free plan is not charged);
+  5. paid: a `PAID` `customer_order`, a `PAID` `renewal` row, and `UPDATE subscription SET
+     current_period_end = next WHERE id = … AND status = 'ACTIVE' AND current_period_end = <the
+     claimed end>`, which must change exactly one row;
+  6. declined: a `FAILED` `customer_order` for the full price, a `FAILED` `renewal` row, and the
+     subscription becomes `PAST_DUE`; the period does not move;
+  7. anything that throws rolls the whole transaction back (no order, no renewal row, no change);
+     the subscription is not claimed again in that run, and the error class alone is logged.
+- A free plan: no charge and no order; a `PAID` renewal with `amount_cents = 0`, and the period
+  moves.
+- A period is charged at most once: two runners never hold the same subscription (`SKIP LOCKED`); a
+  renewed subscription is no longer due; the period moves only from the claimed end; and `UNIQUE
+  (subscription_id, period_end)` refuses a second renewal row for a period.
+- A subscription behind by several periods is renewed once per transaction until it is current; each
+  period is charged and recorded separately.
+- Order with plan changes: a due `SCHEDULED` change (its `effective_at` is the period end) must be
+  applied first, so the renewal is charged at the new plan's price. While it is still `SCHEDULED`
+  the subscription is not renewed; the plan change job runs first.
+- Only `ACTIVE` subscriptions renew. `PAST_DUE` (including a declined renewal), `TRIALING` and
+  `CANCELED` ones are not touched.
+- `PaymentGateway`: there is no payment provider. `SimulatedPaymentGateway` accepts every charge, as
+  upgrades already assume (they write a `PAID` order directly).
+- Schema (V14): `renewal` (`id, customer_id, subscription_id, plan_id, period_end, new_period_end,
+  amount_cents, currency, status PAID|FAILED, order_id, created_at`) with `UNIQUE (subscription_id,
+  period_end)`, an order exactly when the amount is above zero, and a partial index on
+  `subscription (current_period_end) WHERE status = 'ACTIVE'`.
+- Follow-up: a billing anchor. The next end is the previous end plus one month, so a period ending
+  on the 29th–31st drifts (Jan 31 → Feb 29 → Mar 29).
+- Follow-up: a real payment provider. Its charge is an outside call that cannot join the database
+  transaction: a charge could succeed and the commit then fail. The renewal id is passed as the
+  charge's idempotency key for that reason; reconciling such a charge is not built.
+- Follow-up: retrying a declined charge (dunning). A `PAST_DUE` subscription stays as it is, and the
+  `FAILED` row holds the period's `UNIQUE` slot, so a retry of that period needs a schema change.
+- Follow-up: `TRIALING` subscriptions are not charged at the trial end; the policy does not cover
+  trials.
 
 ### Pending plan change in `get_subscription` (support-core and agent schema)
 
