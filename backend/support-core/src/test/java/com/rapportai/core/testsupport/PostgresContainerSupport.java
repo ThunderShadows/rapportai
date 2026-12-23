@@ -36,6 +36,7 @@ public abstract class PostgresContainerSupport {
 		registry.add("support-core.service-api-key", () -> SERVICE_API_KEY);
 		registry.add("support-core.approver-api-key", () -> APPROVER_API_KEY);
 		registry.add("support-core.jobs.apply-scheduled-plan-changes.enabled", () -> "false"); // tests call runOnce()
+		registry.add("support-core.jobs.renew-subscriptions.enabled", () -> "false"); // tests call runOnce()
 	}
 
 	/** Shared secret a person's tool sends in X-Approver-Key to approve or reject; test value only. */

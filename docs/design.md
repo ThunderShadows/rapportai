@@ -339,16 +339,7 @@ follow-ups.
 change) once `effective_at` has passed. It changes the subscription's plan only: no order, no money,
 and `current_period_end` does not move.
 
-- Scheduling (`PlanChangeScheduling`): `runOnce()` runs on a fixed delay, only when
-  `support-core.jobs.apply-scheduled-plan-changes.enabled` is `true`. A missing flag means off;
-  `application.yml` sets it from `SUPPORT_CORE_JOBS_APPLY_SCHEDULED_PLAN_CHANGES_ENABLED`, default
-  `true`. Set that variable to `false` to stop the job; due changes then wait, still `SCHEDULED`.
-  - `@EnableScheduling` sits on that class only, so with the flag off nothing is scheduled.
-  - `delay` and `initial-delay` are ISO-8601 durations, both `PT1M` by default. A fixed delay never
-    overlaps runs on one instance; across instances `SKIP LOCKED` keeps each row to one runner.
-  - A run that throws is logged (error class only) and not rethrown; the next run still happens.
-    A summary (applied, skipped, failed counts) is logged only when a run did something.
-  - Integration tests turn the flag off in their shared setup and call `runOnce()` themselves.
+- Scheduling: see "Scheduling the jobs". It runs before the renewal job on the same timer.
 - One row per transaction, up to 100 rows per run; one `now` from the `Clock` per run.
   1. Claim one due row: `status = 'SCHEDULED' AND effective_at <= now`, oldest `effective_at`
      first, `FOR UPDATE SKIP LOCKED`. A row another runner holds is passed over, not waited on.
@@ -377,8 +368,8 @@ and `current_period_end` does not move.
 ### Renew subscriptions (job, support-core)
 
 `SubscriptionRenewalJob.runOnce()` renews `ACTIVE` subscriptions whose `current_period_end` has
-passed: it charges the plan's full price and moves the period one interval. Nothing runs it on a
-timer yet; it is called directly (tests). Scheduling comes in a separate change.
+passed: it charges the plan's full price and moves the period one interval. It runs on a timer
+after the plan change job (see "Scheduling the jobs").
 
 - One subscription and one period per transaction:
   1. claim one subscription: `ACTIVE`, `current_period_end <= now`, no `SCHEDULED` plan change with
@@ -423,6 +414,34 @@ timer yet; it is called directly (tests). Scheduling comes in a separate change.
   `FAILED` row holds the period's `UNIQUE` slot, so a retry of that period needs a schema change.
 - Follow-up: `TRIALING` subscriptions are not charged at the trial end; the policy does not cover
   trials.
+
+### Scheduling the jobs (`ScheduledJobs`, support-core)
+
+One timer runs both background jobs on a fixed delay: the plan change job first, then the renewal
+job, each only when its own flag is `true`.
+
+- Flags, each set in `application.yml` from an environment variable, default `true`:
+  - `support-core.jobs.apply-scheduled-plan-changes.enabled`
+    (`SUPPORT_CORE_JOBS_APPLY_SCHEDULED_PLAN_CHANGES_ENABLED`);
+  - `support-core.jobs.renew-subscriptions.enabled`
+    (`SUPPORT_CORE_JOBS_RENEW_SUBSCRIPTIONS_ENABLED`).
+- A flag is on only when it is exactly `true` (case ignored); missing or anything else is off. Set
+  a variable to `false` to stop that job: due plan changes then wait as `SCHEDULED`, and due
+  subscriptions are not renewed.
+- With both flags off the configuration is not loaded. `@EnableScheduling` sits on that class only,
+  so nothing is scheduled at all.
+- Timing: `support-core.jobs.apply-scheduled-plan-changes.delay` and `.initial-delay` (ISO-8601,
+  both `PT1M`) time the one timer, so they apply to both jobs despite the name. A fixed delay never
+  overlaps runs on one instance; across instances both jobs claim rows with `SKIP LOCKED`.
+- Order: plan changes first, so a downgrade due at the period end is applied before that
+  subscription is renewed, and the renewal charges the new price in the same tick.
+- Failure isolation: each job is called in its own `try`. A job that throws is logged (error class
+  only) and not rethrown; the other job still runs, and the next tick calls both again. A summary is
+  logged only when a job did something.
+- Renewals on with plan changes off: a subscription with a due `SCHEDULED` change is not renewed
+  (renewal waits for that change), so it stays past its period end until the plan change job runs.
+  It is never charged the old price.
+- Integration tests turn both flags off in their shared setup and call `runOnce()` themselves.
 
 ### Pending plan change in `get_subscription` (support-core and agent schema)
 

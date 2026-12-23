@@ -25,7 +25,13 @@ support-core:
     apply-scheduled-plan-changes:
       # Applies due SCHEDULED plan changes. A missing flag means off; set the env var to false to stop it.
       enabled: ${SUPPORT_CORE_JOBS_APPLY_SCHEDULED_PLAN_CHANGES_ENABLED:true}
-      delay: PT1M # pause between the end of one run and the start of the next
+      # Pause between the end of one run and the start of the next. One timer runs both jobs, so this
+      # (and initial-delay) times the renewal job too: plan changes first, then renewals.
+      delay: PT1M
+    renew-subscriptions:
+      # Charges due ACTIVE subscriptions and moves their period. A missing flag means off; set the env
+      # var to false to stop it.
+      enabled: ${SUPPORT_CORE_JOBS_RENEW_SUBSCRIPTIONS_ENABLED:true}
 
 management:
   endpoints:
