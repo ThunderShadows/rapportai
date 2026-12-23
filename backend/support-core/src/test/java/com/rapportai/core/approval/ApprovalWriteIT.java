@@ -67,6 +67,9 @@ class ApprovalWriteIT extends PostgresContainerSupport {
 	@Autowired
 	ObjectMapper mapper;
 
+	@Autowired
+	ApprovalWriteService approvals;
+
 	private final HttpClient http = HttpClient.newHttpClient();
 
 	private Customer customerA;
@@ -129,6 +132,26 @@ class ApprovalWriteIT extends PostgresContainerSupport {
 		var expires = Instant.parse(JsonPath.read(response.body(), "$.expiresAt"));
 		assertThat(Duration.between(created, expires)).isEqualTo(Duration.ofHours(72));
 		assertThat(approvalsFor(customerA)).isEqualTo(1);
+		assertThat(keyActionsFor(customerA)).containsExactly("request_approval");
+	}
+
+	// 1b. cancel_plan_change: the target is the customer's scheduled plan change, and the row stores the
+	// hash the cancel will be checked against.
+	@Test
+	void aCancelPlanChangeApprovalIsCreatedForTheCustomersScheduledChange() throws Exception {
+		var change = scheduledChange(customerA, ticketA, subscriptionA);
+
+		var response = post(customerA, planChangeCancel(ticketA, change, change));
+
+		assertThat(response.statusCode()).isEqualTo(201);
+		assertThat(JsonPath.<String>read(response.body(), "$.action")).isEqualTo("cancel_plan_change");
+		assertThat(JsonPath.<String>read(response.body(), "$.targetId")).isEqualTo(change);
+		assertThat(JsonPath.<String>read(response.body(), "$.params.planChangeId")).isEqualTo(change);
+		var stored = jdbc.sql("SELECT request_hash FROM approval WHERE ticket_id = :t")
+			.param("t", ticketA)
+			.query(byte[].class)
+			.single();
+		assertThat(stored).isEqualTo(approvals.planChangeCancelHash(ticketA, UUID.fromString(change)));
 		assertThat(keyActionsFor(customerA)).containsExactly("request_approval");
 	}
 
@@ -223,7 +246,8 @@ class ApprovalWriteIT extends PostgresContainerSupport {
 	@ValueSource(strings = { "unknown-action", "cancel-subscription", "unknown-field", "float-amount",
 			"string-amount", "zero-amount", "negative-amount", "huge-amount", "missing-amount", "missing-order",
 			"order-not-a-uuid", "params-not-an-object", "missing-params", "plan-missing-code", "plan-blank-code",
-			"plan-missing-subscription", "plan-unknown-field", "missing-reason", "missing-policy",
+			"plan-missing-subscription", "plan-unknown-field", "cancel-missing-id", "cancel-unknown-field",
+			"cancel-not-a-uuid", "missing-reason", "missing-policy",
 			"missing-ticket" })
 	void invalidRequestsAre422(String variant) throws Exception {
 		var body = switch (variant) {
@@ -251,6 +275,10 @@ class ApprovalWriteIT extends PostgresContainerSupport {
 				request(ticketA, "change_plan", subscriptionA, "{\"planCode\":\"team-monthly\"}");
 			case "plan-unknown-field" -> request(ticketA, "change_plan", subscriptionA, "{\"subscriptionId\":\""
 					+ subscriptionA + "\",\"planCode\":\"team-monthly\",\"direction\":\"downgrade\"}");
+			case "cancel-missing-id" -> request(ticketA, "cancel_plan_change", subscriptionA, "{}");
+			case "cancel-unknown-field" -> request(ticketA, "cancel_plan_change", subscriptionA,
+					"{\"planChangeId\":\"" + subscriptionA + "\",\"subscriptionId\":\"" + subscriptionA + "\"}");
+			case "cancel-not-a-uuid" -> planChangeCancel(ticketA, "change-1", "change-1");
 			case "missing-reason" -> refund(ticketA, orderA, orderA, 4900).replace(
 					"\"reason\":\"Second charge three minutes after the first.\",", "");
 			case "missing-policy" -> refund(ticketA, orderA, orderA, 4900).replace(
@@ -270,9 +298,12 @@ class ApprovalWriteIT extends PostgresContainerSupport {
 	void targetThatDiffersFromTheParamsIs422() throws Exception {
 		var refund = post(customerA, refund(ticketA, orderA2, orderA, 4900));
 		var plan = post(customerA, planChange(ticketA, orderA, subscriptionA, "team-monthly"));
+		var change = scheduledChange(customerA, ticketA, subscriptionA);
+		var cancel = post(customerA, planChangeCancel(ticketA, subscriptionA, change));
 
 		assertThat(refund.statusCode()).isEqualTo(422);
 		assertThat(plan.statusCode()).isEqualTo(422);
+		assertThat(cancel.statusCode()).isEqualTo(422);
 		assertThat(approvalsFor(customerA)).isZero();
 		assertThat(keyActionsFor(customerA)).isEmpty();
 	}
@@ -280,10 +311,15 @@ class ApprovalWriteIT extends PostgresContainerSupport {
 	// 9. Tickets, orders and subscriptions must be the session customer's: otherwise the same 404.
 	@ParameterizedTest
 	@ValueSource(strings = { "unknown-ticket", "foreign-ticket", "foreign-order", "unknown-order",
-			"foreign-subscription" })
+			"foreign-subscription", "foreign-plan-change", "unknown-plan-change" })
 	void anythingNotTheCustomersIs404(String variant) throws Exception {
 		var unknown = UUID.randomUUID().toString();
 		var body = switch (variant) {
+			case "foreign-plan-change" -> {
+				var foreign = scheduledChange(customerB, ticketB, subscriptionB);
+				yield planChangeCancel(ticketA, foreign, foreign);
+			}
+			case "unknown-plan-change" -> planChangeCancel(ticketA, unknown, unknown);
 			case "unknown-ticket" -> refund("T-unknown", orderA, orderA, 4900);
 			case "foreign-ticket" -> refund(ticketB, orderA, orderA, 4900);
 			case "foreign-order" -> refund(ticketA, orderB, orderB, 4900);
@@ -432,6 +468,28 @@ class ApprovalWriteIT extends PostgresContainerSupport {
 		return request(ticket, "change_plan", target,
 				"{\"subscriptionId\":\"" + subscriptionId + "\",\"planCode\":\"" + planCode + "\"}")
 			.replace("\"refund-policy\"", "\"plan-change-policy\"");
+	}
+
+	private String planChangeCancel(String ticket, String target, String planChangeId) {
+		return request(ticket, "cancel_plan_change", target, "{\"planChangeId\":\"" + planChangeId + "\"}")
+			.replace("\"refund-policy\"", "\"plan-change-policy\"");
+	}
+
+	/** A SCHEDULED downgrade on the subscription, written straight to the table; returns its id. */
+	private String scheduledChange(Customer customer, String ticket, String subscriptionId) {
+		var basic = plans.save(new Plan("basic-" + UUID.randomUUID(), "Basic", 900, "USD", BillingInterval.MONTH));
+		return jdbc.sql("""
+				INSERT INTO plan_change (customer_id, subscription_id, from_plan_id, to_plan_id, direction, status,
+				    effective_at, proration_cents, ticket_id)
+				SELECT :c, s.id, s.plan_id, :to, 'DOWNGRADE', 'SCHEDULED', s.current_period_end, 0, :t
+				FROM subscription s WHERE s.id = :s
+				RETURNING id""")
+			.param("c", customer.getId())
+			.param("s", UUID.fromString(subscriptionId))
+			.param("to", basic.getId())
+			.param("t", ticket)
+			.query(String.class)
+			.single();
 	}
 
 	private static String request(String ticket, String action, String target, String paramsJson) {
